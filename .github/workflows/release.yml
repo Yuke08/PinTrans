@@ -1,0 +1,63 @@
+name: Release PinTrans (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Ensure bundled ch_PP-OCRv4 ONNX models exist
+        shell: pwsh
+        run: |
+          $dir = "src-tauri/resources/models"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          if (!(Test-Path "$dir/ch_PP-OCRv4_det_infer.onnx")) {
+            curl.exe -fL -o "$dir/ch_PP-OCRv4_det_infer.onnx" "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx"
+          }
+          if (!(Test-Path "$dir/ch_PP-OCRv4_rec_infer.onnx")) {
+            curl.exe -fL -o "$dir/ch_PP-OCRv4_rec_infer.onnx" "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx"
+          }
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri NSIS Installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "PinTrans v__VERSION__"
+          releaseBody: "Windows 10/11 NSIS installer with bundled offline ch_PP-OCRv4 CN/EN models."
+          releaseDraft: true
+          prerelease: false

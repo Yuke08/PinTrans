@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PinTrans",
+  "version": "0.1.0",
+  "identifier": "dev.pintrans.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "settings",
+        "title": "PinTrans Settings",
+        "url": "index.html?view=settings",
+        "width": 980,
+        "height": 640,
+        "minWidth": 760,
+        "minHeight": 520,
+        "center": true,
+        "decorations": false,
+        "resizable": true,
+        "visible": true
+      },
+      {
+        "label": "capture",
+        "title": "PinTrans Capture",
+        "url": "index.html?view=capture",
+        "width": 800,
+        "height": 600,
+        "decorations": false,
+        "transparent": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": true,
+        "shadow": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "PinTrans Contributors",
+    "copyright": "Copyright (c) 2026 PinTrans Contributors (MIT License)",
+    "shortDescription": "Windows minimalist screenshot pinning with WeChat-style in-place OCR and overlay translation",
+    "resources": ["resources/models/*"],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true,
+        "installMode": "currentUser"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

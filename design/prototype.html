@@ -1,0 +1,3415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PinTrans — UI Design Prototype v2 (Phase 1 Refined)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: 'Segoe UI Variable Display', 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* =========================================================
+     Graphical-Style Theme System (Full Neutral Scale + States)
+     Scoped strictly to #app (no :root overrides)
+     ========================================================= */
+  #app {
+    --r-xs: 4px;
+    --r-sm: 6px;
+    --r-md: 8px;
+    --r-lg: 10px;
+    --r-xl: 12px;
+    --r-pill: 999px;
+    --ease-fluent: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-snap: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-fast: 130ms;
+    --dur-mid: 220ms;
+    --dur-reveal: 340ms;
+
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-canvas);
+    color: var(--fg-primary);
+    transition: background var(--dur-mid) ease, color var(--dur-mid) ease;
+  }
+
+  /* Reduced Motion Support (System + Review Toggle) */
+  @media (prefers-reduced-motion: reduce) {
+    #app { --dur-fast: 0ms; --dur-mid: 0ms; --dur-reveal: 0ms; }
+  }
+  #app[data-reduced-motion="true"] {
+    --dur-fast: 0ms;
+    --dur-mid: 0ms;
+    --dur-reveal: 0ms;
+  }
+
+  /* DARK THEME: Deep Layered Graphite (Win11 Mica / Acrylic) */
+  #app[data-theme="dark"] {
+    --bg-canvas: #121215;
+    --bg-shell: rgba(24, 24, 28, 0.92);
+    --bg-mica: #1C1C20;
+    --bg-sidebar: #17171A;
+    --bg-card: #242429;
+    --bg-card-hover: #2B2B31;
+    --bg-card-nested: #1E1E23;
+    --bg-elevated: #2D2D34;
+    --bg-acrylic: rgba(30, 30, 35, 0.86);
+    --bg-acrylic-strong: rgba(26, 26, 31, 0.94);
+    --bg-subtle: rgba(255, 255, 255, 0.045);
+    --bg-subtle-hover: rgba(255, 255, 255, 0.085);
+    --bg-subtle-active: rgba(255, 255, 255, 0.12);
+    --bg-input: #1A1A1F;
+
+    --border-1: rgba(255, 255, 255, 0.065);
+    --border-2: rgba(255, 255, 255, 0.115);
+    --border-3: rgba(255, 255, 255, 0.17);
+    --border-specular: rgba(255, 255, 255, 0.09);
+
+    --fg-primary: #F4F4F6;
+    --fg-secondary: #A9A9B3;
+    --fg-tertiary: #767682;
+    --fg-disabled: #55555F;
+
+    --accent: #60CDFF;
+    --accent-solid: #4CC2FF;
+    --accent-hover: #6ED0FF;
+    --accent-active: #35B5F5;
+    --accent-on-solid: #041C2C;
+    --accent-soft: rgba(96, 205, 255, 0.12);
+    --accent-border: rgba(96, 205, 255, 0.32);
+    --focus-ring: rgba(96, 205, 255, 0.55);
+
+    --success: #6CCB5F;
+    --success-soft: rgba(108, 203, 95, 0.13);
+    --success-border: rgba(108, 203, 95, 0.28);
+    --warning: #F5C451;
+    --warning-soft: rgba(245, 196, 81, 0.13);
+    --warning-border: rgba(245, 196, 81, 0.28);
+    --danger: #FF8A95;
+    --danger-solid: #D92B3A;
+    --danger-soft: rgba(217, 43, 58, 0.16);
+
+    --shadow-window: 0 28px 70px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.36);
+    --shadow-flyout: 0 14px 36px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.32);
+    --shadow-pin: 0 24px 60px rgba(0, 0, 0, 0.64), 0 4px 14px rgba(0, 0, 0, 0.38);
+
+    --wall-1: #0D1320;
+    --wall-2: #151F33;
+    --wall-3: #1A2942;
+    --wall-glow-a: rgba(76, 194, 255, 0.16);
+    --wall-glow-b: rgba(129, 140, 248, 0.14);
+    --desk-win-bg: #1B1C20;
+    --desk-win-bar: #15161A;
+    --desk-win-fg: #E5E7EB;
+    --desk-win-muted: #8E95A5;
+    --desk-win-border: rgba(255, 255, 255, 0.08);
+    --taskbar-bg: rgba(22, 22, 26, 0.84);
+  }
+
+  /* LIGHT THEME: Crisp Translucent Porcelain (Win11 Fluent Light) */
+  #app[data-theme="light"] {
+    --bg-canvas: #E6EAF0;
+    --bg-shell: rgba(250, 251, 253, 0.94);
+    --bg-mica: #F4F5F7;
+    --bg-sidebar: #EBEEF2;
+    --bg-card: #FFFFFF;
+    --bg-card-hover: #FAFBFD;
+    --bg-card-nested: #F7F8FA;
+    --bg-elevated: #FFFFFF;
+    --bg-acrylic: rgba(252, 253, 255, 0.88);
+    --bg-acrylic-strong: rgba(253, 254, 255, 0.96);
+    --bg-subtle: rgba(15, 23, 42, 0.038);
+    --bg-subtle-hover: rgba(15, 23, 42, 0.068);
+    --bg-subtle-active: rgba(15, 23, 42, 0.105);
+    --bg-input: #FFFFFF;
+
+    --border-1: rgba(15, 23, 42, 0.07);
+    --border-2: rgba(15, 23, 42, 0.125);
+    --border-3: rgba(15, 23, 42, 0.18);
+    --border-specular: rgba(255, 255, 255, 0.85);
+
+    --fg-primary: #18191D;
+    --fg-secondary: #585D68;
+    --fg-tertiary: #848A96;
+    --fg-disabled: #B1B6C0;
+
+    --accent: #0067C0;
+    --accent-solid: #0067C0;
+    --accent-hover: #005AA8;
+    --accent-active: #004C8F;
+    --accent-on-solid: #FFFFFF;
+    --accent-soft: rgba(0, 103, 192, 0.09);
+    --accent-border: rgba(0, 103, 192, 0.28);
+    --focus-ring: rgba(0, 103, 192, 0.42);
+
+    --success: #0F7B0F;
+    --success-soft: rgba(15, 123, 15, 0.09);
+    --success-border: rgba(15, 123, 15, 0.22);
+    --warning: #9D5D00;
+    --warning-soft: rgba(157, 93, 0, 0.09);
+    --warning-border: rgba(157, 93, 0, 0.22);
+    --danger: #C42B1C;
+    --danger-solid: #C42B1C;
+    --danger-soft: rgba(196, 43, 28, 0.10);
+
+    --shadow-window: 0 22px 56px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+    --shadow-flyout: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+    --shadow-pin: 0 20px 50px rgba(15, 23, 42, 0.20), 0 4px 12px rgba(15, 23, 42, 0.08);
+
+    --wall-1: #DDE8F6;
+    --wall-2: #ECF2FA;
+    --wall-3: #D4E2F4;
+    --wall-glow-a: rgba(0, 103, 192, 0.11);
+    --wall-glow-b: rgba(99, 102, 241, 0.09);
+    --desk-win-bg: #FFFFFF;
+    --desk-win-bar: #F3F5F8;
+    --desk-win-fg: #1E293B;
+    --desk-win-muted: #64748B;
+    --desk-win-border: rgba(15, 23, 42, 0.08);
+    --taskbar-bg: rgba(244, 247, 251, 0.86);
+  }
+
+  .mono {
+    font-family: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Unified Icon Base (Amicons Principle: locked stroke, uniform box) */
+  .ic {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .ic-sm { width: 13px; height: 13px; }
+  .ic-lg { width: 17px; height: 17px; }
+
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  /* =========================================================
+     Top Design Review Chrome
+     ========================================================= */
+  .review-bar {
+    height: 50px;
+    flex-shrink: 0;
+    background: var(--bg-shell);
+    border-bottom: 1px solid var(--border-1);
+    backdrop-filter: blur(20px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 12px;
+    z-index: 100;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: linear-gradient(135deg, #0067C0 0%, #2AA8F2 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0, 103, 192, 0.30), inset 0 1px 0 rgba(255,255,255,0.32);
+    flex-shrink: 0;
+  }
+
+  .brand-name {
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .version-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+    white-space: nowrap;
+  }
+
+  /* Sliding Segmented Tabs (Rare UI / WinUI 3 feel) */
+  .sliding-group {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-subtle);
+    padding: 3px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-1);
+    gap: 2px;
+  }
+
+  .slide-thumb {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    height: calc(100% - 6px);
+    border-radius: var(--r-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border-1);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14), inset 0 1px 0 var(--border-specular);
+    transition: transform var(--dur-mid) var(--ease-fluent), width var(--dur-mid) var(--ease-fluent);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .view-tab {
+    position: relative;
+    z-index: 1;
+    border: none;
+    background: transparent;
+    color: var(--fg-secondary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 12px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: color var(--dur-fast) ease;
+  }
+  .view-tab:hover { color: var(--fg-primary); }
+  .view-tab.active { color: var(--fg-primary); font-weight: 600; }
+  .view-tab code {
+    font-family: 'Cascadia Code', Consolas, monospace;
+    font-size: 11px;
+    color: var(--fg-tertiary);
+  }
+  .view-tab.active code { color: var(--accent); }
+
+  .review-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .ctrl-btn {
+    border: 1px solid var(--border-1);
+    background: var(--bg-subtle);
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-fast) ease;
+  }
+  .ctrl-btn:hover { background: var(--bg-subtle-hover); border-color: var(--border-2); }
+  .ctrl-btn:active { transform: scale(0.97); }
+  .ctrl-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+  }
+
+  /* =========================================================
+     Main Stage Container
+     ========================================================= */
+  .stage-wrap {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+  }
+
+  .view-panel {
+    display: none;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+  .view-panel.active { display: flex; flex-direction: column; }
+
+  .win-desktop {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 62% 58% at 20% 24%, var(--wall-glow-a), transparent 72%),
+      radial-gradient(ellipse 52% 54% at 82% 76%, var(--wall-glow-b), transparent 70%),
+      linear-gradient(135deg, var(--wall-1) 0%, var(--wall-2) 50%, var(--wall-3) 100%);
+  }
+
+  /* Floating Stage State Pill Bar */
+  .stage-mode-bar {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 4px;
+    border-radius: var(--r-lg);
+    background: var(--bg-acrylic-strong);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-flyout), inset 0 1px 0 var(--border-specular);
+    backdrop-filter: blur(26px) saturate(165%);
+    max-width: calc(100% - 24px);
+    overflow-x: auto;
+  }
+
+  .stage-mode-btn {
+    border: none;
+    background: transparent;
+    color: var(--fg-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: all var(--dur-fast) ease;
+  }
+  .stage-mode-btn:hover { color: var(--fg-primary); background: var(--bg-subtle-hover); }
+  .stage-mode-btn.active {
+    background: var(--accent-solid);
+    color: var(--accent-on-solid);
+    font-weight: 600;
+  }
+  .stage-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-2);
+    margin: 0 3px;
+    flex-shrink: 0;
+  }
+
+  /* =========================================================
+     Custom Fluent Tooltip (No Ugly Native Title Popups)
+     ========================================================= */
+  [data-tip] { position: relative; }
+  [data-tip]::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%) translateY(3px);
+    padding: 4px 8px;
+    border-radius: var(--r-sm);
+    background: rgba(18, 18, 22, 0.94);
+    color: #F4F4F6;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    z-index: 120;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.36);
+    transition: opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-fluent);
+  }
+  [data-tip]:hover::after {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* =========================================================
+     VIEW 1: /capture — Screenshot + Annotate + OCR + Translate
+     ========================================================= */
+  .capture-scene {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 64px 24px 76px;
+  }
+
+  .sim-browser {
+    width: 960px;
+    max-width: 100%;
+    height: 540px;
+    border-radius: var(--r-xl);
+    background: var(--desk-win-bg);
+    border: 1px solid var(--desk-win-border);
+    box-shadow: var(--shadow-window);
+    overflow: visible;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .sim-browser-clip {
+    border-radius: var(--r-xl);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+  }
+
+  .sim-browser-bar {
+    height: 38px;
+    background: var(--desk-win-bar);
+    border-bottom: 1px solid var(--desk-win-border);
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    gap: 12px;
+  }
+
+  .sim-tab {
+    background: var(--desk-win-bg);
+    color: var(--desk-win-fg);
+    font-size: 12px;
+    padding: 5px 14px;
+    border-radius: 7px 7px 0 0;
+    margin-top: 8px;
+    border: 1px solid var(--desk-win-border);
+    border-bottom: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .sim-url {
+    flex: 1;
+    max-width: 420px;
+    height: 24px;
+    background: var(--bg-subtle);
+    border-radius: var(--r-pill);
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    font-size: 11.5px;
+    color: var(--desk-win-muted);
+  }
+
+  .sim-browser-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 204px 1fr;
+    min-height: 0;
+  }
+
+  .sim-docs-nav {
+    border-right: 1px solid var(--desk-win-border);
+    padding: 18px 14px;
+    color: var(--desk-win-muted);
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sim-docs-nav-item { padding: 6px 10px; border-radius: var(--r-sm); }
+  .sim-docs-nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Smart Window Detection Outline */
+  .window-detect-outline {
+    position: absolute;
+    inset: -2px;
+    border: 2px solid #38BDF8;
+    border-radius: 13px;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.28), 0 0 0 4px rgba(56, 189, 248, 0.18);
+    pointer-events: none;
+    z-index: 20;
+    opacity: 0;
+    transition: opacity var(--dur-mid) ease;
+  }
+  .window-detect-outline.visible { opacity: 1; }
+
+  .window-detect-tag {
+    position: absolute;
+    top: -32px;
+    left: 0;
+    background: rgba(16, 18, 24, 0.92);
+    color: #F4F4F6;
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+    backdrop-filter: blur(12px);
+  }
+
+  /* Active Capture Selection Region */
+  .selection-box {
+    position: absolute;
+    left: 224px;
+    top: 52px;
+    width: 692px;
+    height: 412px;
+    z-index: 26;
+    border: 1.5px solid #38BDF8;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.50);
+    transition: border-color var(--dur-mid) ease, box-shadow var(--dur-mid) ease;
+  }
+  .selection-box.detect-mode {
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.24);
+    border-style: dashed;
+    border-color: rgba(56, 189, 248, 0.8);
+  }
+
+  .sel-handle {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    background: #FFFFFF;
+    border: 1.5px solid #0067C0;
+    border-radius: 2px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+  .sel-handle.nw { top: -4px; left: -4px; cursor: nwse-resize; }
+  .sel-handle.n  { top: -4px; left: 50%; transform: translateX(-50%); cursor: ns-resize; }
+  .sel-handle.ne { top: -4px; right: -4px; cursor: nesw-resize; }
+  .sel-handle.e  { top: 50%; right: -4px; transform: translateY(-50%); cursor: ew-resize; }
+  .sel-handle.se { bottom: -4px; right: -4px; cursor: nwse-resize; }
+  .sel-handle.s  { bottom: -4px; left: 50%; transform: translateX(-50%); cursor: ns-resize; }
+  .sel-handle.sw { bottom: -4px; left: -4px; cursor: nesw-resize; }
+  .sel-handle.w  { top: 50%; left: -4px; transform: translateY(-50%); cursor: ew-resize; }
+
+  .sel-size-badge {
+    position: absolute;
+    top: -31px;
+    left: 0;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--r-sm);
+    background: rgba(18, 18, 22, 0.90);
+    color: #F4F4F6;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 11.5px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    backdrop-filter: blur(12px);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30);
+    white-space: nowrap;
+  }
+
+  /* Captured Document Surface */
+  .doc-capture-surface {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: #FFFFFF;
+    color: #18191D;
+    overflow: hidden;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  .doc-hero {
+    border-radius: var(--r-lg);
+    padding: 16px 18px;
+    background: linear-gradient(125deg, #0F172A 0%, #1E3A8A 55%, #0284C7 100%);
+    color: #FFFFFF;
+    position: relative;
+    overflow: hidden;
+  }
+  .doc-hero::after {
+    content: "";
+    position: absolute;
+    right: -30px;
+    top: -35px;
+    width: 170px;
+    height: 170px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(56, 189, 248, 0.40) 0%, transparent 70%);
+    pointer-events: none;
+  }
+  .doc-hero-kicker {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #7DD3FC;
+    margin-bottom: 4px;
+  }
+  .doc-hero-title {
+    font-size: 18.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-bottom: 5px;
+  }
+  .doc-hero-sub {
+    font-size: 12.5px;
+    color: rgba(226, 232, 240, 0.92);
+    line-height: 1.45;
+  }
+
+  .doc-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .doc-feature-box {
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: var(--r-md);
+    padding: 11px 13px;
+  }
+  .doc-feature-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0F172A;
+    margin-bottom: 4px;
+  }
+  .doc-feature-desc {
+    font-size: 12px;
+    color: #475569;
+    line-height: 1.48;
+  }
+
+  .doc-code-box {
+    background: #0F172A;
+    color: #E2E8F0;
+    border-radius: var(--r-md);
+    padding: 11px 14px;
+    font-size: 12px;
+    line-height: 1.55;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  .doc-code-comment { color: #64748B; }
+  .doc-code-key { color: #38BDF8; }
+  .doc-code-str { color: #86EFAC; }
+
+  .doc-footer-note {
+    font-size: 12px;
+    color: #334155;
+    background: #EFF6FF;
+    border-left: 3px solid #0067C0;
+    padding: 8px 12px;
+    border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  }
+
+  /* =========================================================
+     Signature Motion #1: Directional Scan-Reveal In-Place Overlay
+     (React Bits / Prompt Motion restraint: 1 crisp sweep, then still)
+     ========================================================= */
+  .inplace-translate-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    pointer-events: none;
+    clip-path: inset(0 100% 0 0);
+    opacity: 0;
+    transition:
+      clip-path var(--dur-reveal) var(--ease-fluent),
+      opacity var(--dur-mid) ease;
+  }
+  .inplace-translate-layer.visible {
+    clip-path: inset(0 0 0 0);
+    opacity: 1;
+  }
+
+  /* Subtle 1px optical scan beam that sweeps once during translation reveal */
+  .scan-beam {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 68px;
+    left: -80px;
+    z-index: 38;
+    pointer-events: none;
+    background: linear-gradient(90deg, transparent 0%, rgba(96, 205, 255, 0.22) 86%, rgba(96, 205, 255, 0.72) 100%);
+    opacity: 0;
+  }
+  .scan-beam.sweeping {
+    animation: scanSweep var(--dur-reveal) var(--ease-fluent) forwards;
+  }
+  @keyframes scanSweep {
+    0%   { left: -68px; opacity: 0.9; }
+    85%  { opacity: 0.7; }
+    100% { left: 100%; opacity: 0; }
+  }
+
+  .tr-patch {
+    position: absolute;
+    border-radius: 5px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .tr-patch.frosted {
+    background: rgba(15, 32, 72, 0.80);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(125, 211, 252, 0.16);
+    padding: 4px 8px;
+    color: #FFFFFF;
+  }
+  .tr-patch.solid-light { background: #F8FAFC; color: #0F172A; padding: 2px 4px; }
+  .tr-patch.solid-blue  { background: #EFF6FF; color: #1E3A8A; padding: 2px 4px; }
+  .tr-patch.solid-dark  { background: #0F172A; color: #94A3B8; padding: 1px 4px; }
+
+  /* Layer B: WeChat-Style Interactive OCR Text Boxes */
+  .ocr-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 35;
+    display: none;
+    background: rgba(0, 18, 40, 0.05);
+    cursor: text;
+  }
+  .ocr-layer.visible { display: block; }
+
+  .ocr-box {
+    position: absolute;
+    border-radius: var(--r-xs);
+    border: 1.5px solid rgba(56, 189, 248, 0.65);
+    background: rgba(56, 189, 248, 0.09);
+    cursor: pointer;
+    transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+  }
+  .ocr-box:hover {
+    background: rgba(0, 103, 192, 0.18);
+    border-color: #0067C0;
+  }
+  .ocr-box.selected {
+    background: rgba(0, 103, 192, 0.25);
+    border-color: #0067C0;
+    box-shadow: 0 0 0 2px rgba(0, 103, 192, 0.14);
+  }
+  .ocr-box.selected::after {
+    content: "";
+    position: absolute;
+    top: -7px;
+    right: -7px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #0067C0 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5L6.5 11.5L12.5 5'/%3E%3C/svg%3E") center/10px no-repeat;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.28);
+  }
+
+  /* Layer C: Independent Vector Annotation Layer */
+  .annotation-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--dur-mid) ease;
+  }
+  .annotation-layer.visible { opacity: 1; }
+
+  /* Pixel Magnifier Loupe */
+  .magnifier-loupe {
+    position: absolute;
+    right: -146px;
+    bottom: -16px;
+    width: 132px;
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    background: rgba(20, 20, 24, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.50);
+    z-index: 48;
+    opacity: 0;
+    transform: scale(0.95);
+    pointer-events: none;
+    transition: opacity var(--dur-mid) var(--ease-fluent), transform var(--dur-mid) var(--ease-fluent);
+  }
+  .magnifier-loupe.visible { opacity: 1; transform: scale(1); }
+
+  .mag-grid {
+    width: 132px;
+    height: 88px;
+    position: relative;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.12) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.12) 1px, transparent 1px),
+      linear-gradient(135deg, #0F172A 0%, #1E3A8A 52%, #0284C7 52%, #E2E8F0 52%, #FFFFFF 100%);
+    background-size: 12px 12px, 12px 12px, 100% 100%;
+  }
+  .mag-crosshair {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 12px;
+    height: 12px;
+    transform: translate(-50%, -50%);
+    border: 2px solid #60CDFF;
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.7);
+  }
+  .mag-info {
+    padding: 7px 8px;
+    color: #F4F4F6;
+    font-size: 10.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .mag-row { display: flex; align-items: center; justify-content: space-between; }
+  .mag-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: #1E3A8A;
+    border: 1px solid rgba(255,255,255,0.4);
+    display: inline-block;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  /* Floating Fluent Toolbars */
+  .capture-toolbar-stack {
+    position: absolute;
+    right: 0;
+    bottom: -52px;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+  }
+
+  .fluent-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 6px;
+    border-radius: var(--r-lg);
+    background: var(--bg-acrylic-strong);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-flyout), inset 0 1px 0 var(--border-specular);
+    backdrop-filter: blur(26px) saturate(165%);
+  }
+
+  .tb-btn {
+    height: 32px;
+    min-width: 32px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) ease;
+  }
+  .tb-btn:hover { background: var(--bg-subtle-hover); }
+  .tb-btn:active { transform: scale(0.95); }
+  .tb-btn.active { background: var(--accent-soft); color: var(--accent); }
+
+  .tb-btn.ai-pill {
+    padding: 0 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-1);
+  }
+  .tb-btn.ai-pill:hover { border-color: var(--accent-border); color: var(--accent); }
+  .tb-btn.ai-pill.active {
+    background: var(--accent-solid);
+    color: var(--accent-on-solid);
+    border-color: transparent;
+    font-weight: 600;
+  }
+
+  .tb-btn.primary-check {
+    background: #0F7B0F;
+    color: #FFFFFF;
+    padding: 0 11px;
+    font-weight: 600;
+  }
+  .tb-btn.primary-check:hover { background: #139113; }
+  .tb-btn.close-x:hover { background: var(--danger-soft); color: var(--danger); }
+
+  .tb-sep { width: 1px; height: 18px; background: var(--border-2); margin: 0 4px; }
+
+  .context-bar {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: var(--r-md);
+    background: var(--bg-acrylic-strong);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-flyout), inset 0 1px 0 var(--border-specular);
+    backdrop-filter: blur(26px) saturate(165%);
+    font-size: 12px;
+    animation: flyIn var(--dur-fast) var(--ease-fluent);
+  }
+  .context-bar.visible { display: flex; }
+
+  @keyframes flyIn {
+    from { opacity: 0; transform: translateY(4px) scale(0.98); }
+    to   { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  .color-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    cursor: pointer;
+    border: 1.5px solid rgba(0, 0, 0, 0.16);
+    transition: transform var(--dur-fast) ease;
+  }
+  .color-dot:hover { transform: scale(1.14); }
+  .color-dot.active {
+    box-shadow: 0 0 0 2px var(--bg-acrylic-strong), 0 0 0 3.5px var(--accent);
+  }
+
+  .stroke-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--r-sm);
+    border: none;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .stroke-btn.active { background: var(--accent-soft); }
+  .stroke-btn span { border-radius: 50%; background: var(--fg-primary); display: block; }
+  .stroke-btn.active span { background: var(--accent); }
+
+  .sel-top-bar {
+    position: absolute;
+    top: -42px;
+    right: 0;
+    z-index: 50;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: var(--r-md);
+    background: var(--bg-acrylic-strong);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-flyout), inset 0 1px 0 var(--border-specular);
+    backdrop-filter: blur(24px) saturate(165%);
+    font-size: 12px;
+    white-space: nowrap;
+    animation: flyIn var(--dur-fast) var(--ease-fluent);
+  }
+  .sel-top-bar.visible { display: flex; }
+
+  .fluent-select-mini {
+    background: var(--bg-subtle);
+    color: var(--fg-primary);
+    border: 1px solid var(--border-2);
+    border-radius: var(--r-sm);
+    padding: 3px 8px;
+    font-family: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  /* =========================================================
+     VIEW 2: /pin — Minimalist Snipaste Floating Pin Window
+     ========================================================= */
+  .pin-workspace {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .bg-ide-mock {
+    position: absolute;
+    left: 48px;
+    top: 76px;
+    width: 720px;
+    height: 440px;
+    border-radius: var(--r-xl);
+    background: var(--desk-win-bg);
+    border: 1px solid var(--desk-win-border);
+    opacity: 0.72;
+    box-shadow: var(--shadow-window);
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .bg-ide-top {
+    height: 34px;
+    background: var(--desk-win-bar);
+    border-bottom: 1px solid var(--desk-win-border);
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    font-size: 11.5px;
+    color: var(--desk-win-muted);
+    gap: 10px;
+  }
+  .bg-ide-code {
+    padding: 18px 22px;
+    font-size: 12px;
+    line-height: 1.72;
+    color: var(--desk-win-muted);
+  }
+
+  .pin-window {
+    position: absolute;
+    border-radius: var(--r-lg);
+    overflow: visible;
+    box-shadow: var(--shadow-pin);
+    cursor: grab;
+    transition: box-shadow var(--dur-mid) ease, transform var(--dur-fast) var(--ease-fluent);
+    transform-origin: center center;
+  }
+  .pin-window:active { cursor: grabbing; }
+  .pin-window.focused {
+    box-shadow: var(--shadow-pin), 0 0 0 1.5px var(--accent-border);
+  }
+
+  .pin-frame {
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    border: 1px solid var(--border-2);
+    position: relative;
+    background: #FFFFFF;
+  }
+
+  .pin-hover-pill {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 45;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px 4px;
+    border-radius: var(--r-pill);
+    background: rgba(20, 20, 24, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(16px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+    opacity: 0;
+    transform: translateY(-3px);
+    transition: opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-fluent);
+  }
+  .pin-window:hover .pin-hover-pill,
+  .pin-window.force-hover .pin-hover-pill {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .pin-pill-btn {
+    border: none;
+    background: transparent;
+    color: #F4F4F6;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--r-pill);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background var(--dur-fast) ease;
+  }
+  .pin-pill-btn:hover { background: rgba(255, 255, 255, 0.14); }
+  .pin-pill-btn.active { background: #0067C0; color: #FFFFFF; }
+  .pin-pill-btn.close-pin:hover { background: #D92B3A; color: #FFFFFF; }
+
+  .pin-lang-tag {
+    position: absolute;
+    left: 10px;
+    top: 10px;
+    z-index: 42;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: var(--r-sm);
+    background: rgba(16, 18, 26, 0.76);
+    color: #E0F2FE;
+    border: 1px solid rgba(96, 205, 255, 0.28);
+    backdrop-filter: blur(10px);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--dur-fast) ease;
+  }
+  .pin-window:hover .pin-lang-tag,
+  .pin-window.force-hover .pin-lang-tag { opacity: 1; }
+
+  .pin-hud {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%) translateY(4px);
+    z-index: 48;
+    padding: 5px 12px;
+    border-radius: var(--r-pill);
+    background: rgba(18, 18, 22, 0.88);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(14px);
+    font-size: 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-fluent);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.36);
+  }
+  .pin-hud.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Fluent Win11 Right-Click Context Menu */
+  .fluent-menu {
+    position: absolute;
+    width: 228px;
+    padding: 5px;
+    border-radius: var(--r-lg);
+    background: var(--bg-acrylic-strong);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-flyout), inset 0 1px 0 var(--border-specular);
+    backdrop-filter: blur(28px) saturate(170%);
+    z-index: 80;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    transform-origin: top left;
+    animation: menuPop var(--dur-fast) var(--ease-fluent);
+  }
+  .fluent-menu.visible { display: flex; }
+
+  @keyframes menuPop {
+    from { opacity: 0; transform: scale(0.96) translateY(-4px); }
+    to   { opacity: 1; transform: scale(1) translateY(0); }
+  }
+
+  .menu-item {
+    border: none;
+    background: transparent;
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    padding: 7px 10px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+    transition: background var(--dur-fast) ease;
+  }
+  .menu-item:hover { background: var(--bg-subtle-hover); }
+  .menu-item-left { display: flex; align-items: center; gap: 9px; color: var(--fg-primary); }
+  .menu-item-left .ic { color: var(--fg-secondary); }
+  .menu-shortcut {
+    font-size: 11px;
+    color: var(--fg-tertiary);
+    font-family: 'Cascadia Code', Consolas, monospace;
+  }
+  .menu-sep { height: 1px; background: var(--border-1); margin: 4px 6px; }
+  .menu-item.danger .menu-item-left,
+  .menu-item.danger .menu-item-left .ic { color: var(--danger); }
+
+  .win-taskbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 42px;
+    background: var(--taskbar-bg);
+    border-top: 1px solid var(--border-1);
+    backdrop-filter: blur(24px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    z-index: 70;
+  }
+  .taskbar-hint { font-size: 12px; color: var(--fg-secondary); }
+  .tray-area { display: flex; align-items: center; gap: 10px; }
+  .tray-icon-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-primary);
+    height: 30px;
+    padding: 0 9px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: inherit;
+    font-size: 12px;
+    transition: all var(--dur-fast) ease;
+  }
+  .tray-icon-btn:hover, .tray-icon-btn.active {
+    background: var(--bg-subtle-hover);
+    border-color: var(--border-1);
+  }
+
+  /* =========================================================
+     VIEW 3: /settings — WinUI 3 Fluent Settings Center
+     ========================================================= */
+  .settings-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 24px;
+    overflow: hidden;
+  }
+
+  .win-settings-window {
+    width: 980px;
+    max-width: 100%;
+    height: 624px;
+    max-height: 100%;
+    border-radius: var(--r-xl);
+    background: var(--bg-mica);
+    border: 1px solid var(--border-2);
+    box-shadow: var(--shadow-window), inset 0 1px 0 var(--border-specular);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .win-titlebar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 16px;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border-1);
+  }
+  .win-title-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .win-caption-btns { display: flex; height: 100%; }
+  .win-cap {
+    width: 44px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-secondary);
+    cursor: default;
+  }
+  .win-cap:hover { background: var(--bg-subtle-hover); color: var(--fg-primary); }
+  .win-cap.close:hover { background: #D92B3A; color: #FFFFFF; }
+
+  .settings-body {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 232px 1fr;
+  }
+
+  .settings-nav {
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-1);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    position: relative;
+  }
+
+  .nav-rail-indicator {
+    position: absolute;
+    left: 12px;
+    top: 22px;
+    width: 3px;
+    height: 18px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    transition: transform var(--dur-mid) var(--ease-fluent);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .nav-item {
+    position: relative;
+    border: none;
+    background: transparent;
+    color: var(--fg-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    height: 38px;
+    padding: 0 12px 0 14px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+    text-align: left;
+  }
+  .nav-item:hover { background: var(--bg-subtle-hover); color: var(--fg-primary); }
+  .nav-item.active { background: var(--bg-subtle-hover); color: var(--fg-primary); font-weight: 600; }
+  .nav-item.active .ic { color: var(--accent); }
+
+  .nav-footer-card {
+    margin-top: auto;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-1);
+    font-size: 11.5px;
+    color: var(--fg-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .settings-content {
+    padding: 24px 30px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .settings-content::-webkit-scrollbar { width: 6px; }
+  .settings-content::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: var(--r-pill); }
+
+  .settings-pane { display: none; flex-direction: column; gap: 15px; }
+  .settings-pane.active { display: flex; }
+
+  .pane-title {
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+  .pane-subtitle {
+    font-size: 12.5px;
+    color: var(--fg-secondary);
+    margin: -10px 0 2px;
+  }
+  .section-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg-secondary);
+    margin-top: 2px;
+    margin-bottom: -7px;
+  }
+
+  .setting-group { display: flex; flex-direction: column; gap: 4px; }
+
+  .setting-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-1);
+    border-radius: var(--r-md);
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+  }
+  .setting-card:hover { background: var(--bg-card-hover); }
+  .setting-card.vertical { flex-direction: column; align-items: stretch; gap: 0; padding: 0; overflow: hidden; }
+  .setting-card.selectable { cursor: pointer; }
+  .setting-card.selected {
+    border-color: var(--accent-border);
+    box-shadow: inset 0 0 0 1px var(--accent-soft);
+  }
+
+  /* WinUI 3 Expander Card Header & Body */
+  .expander-head {
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .expander-body {
+    display: none;
+    padding: 12px 16px 15px;
+    border-top: 1px solid var(--border-1);
+    background: var(--bg-card-nested);
+    flex-direction: column;
+    gap: 11px;
+  }
+  .setting-card.expanded .expander-body { display: flex; }
+
+  .setting-info { display: flex; align-items: center; gap: 12px; min-width: 0; }
+
+  /* Uniform Icon Container (Amicons + LobeHub Icons Principle) */
+  .icon-box {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .brand-badge-sq {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .brand-chip-ic {
+    width: 15px;
+    height: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .setting-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--fg-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .setting-desc { font-size: 12px; color: var(--fg-secondary); margin-top: 1px; }
+
+  /* Fluent Toggle Switch */
+  .fluent-toggle {
+    width: 40px;
+    height: 20px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border-3);
+    background: transparent;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+  }
+  .fluent-toggle::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--fg-secondary);
+    transition: transform var(--dur-mid) var(--ease-fluent), background var(--dur-fast) ease;
+  }
+  .fluent-toggle.on { background: var(--accent-solid); border-color: var(--accent-solid); }
+  .fluent-toggle.on::after { transform: translateX(20px); background: var(--accent-on-solid); }
+
+  .f-btn {
+    border: 1px solid var(--border-2);
+    background: var(--bg-card);
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background var(--dur-fast) ease, transform var(--dur-fast) ease;
+  }
+  .f-btn:hover { background: var(--bg-subtle-hover); }
+  .f-btn:active { transform: scale(0.97); }
+  .f-btn.primary {
+    background: var(--accent-solid);
+    color: var(--accent-on-solid);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .f-btn.primary:hover { background: var(--accent-hover); }
+
+  .f-input, .f-select {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-2);
+    border-bottom-width: 1.5px;
+    background: var(--bg-input);
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+  }
+
+  .keycap-btn {
+    min-width: 98px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-2);
+    border-bottom-width: 2px;
+    background: var(--bg-input);
+    color: var(--fg-primary);
+    font-family: 'Cascadia Code', Consolas, monospace;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all var(--dur-fast) ease;
+  }
+  .keycap-btn.recording {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .status-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .status-pill.green { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border); }
+  .status-pill.blue  { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .status-pill.amber { background: var(--warning-soft); color: var(--warning); border: 1px solid var(--warning-border); }
+
+  .dot-live { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+  .info-bar {
+    padding: 11px 14px;
+    border-radius: var(--r-md);
+    background: var(--success-soft);
+    border: 1px solid var(--success-border);
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--fg-primary);
+  }
+  .info-bar .ic { color: var(--success); margin-top: 2px; }
+
+  .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .preset-chip {
+    border: 1px solid var(--border-1);
+    background: var(--bg-card);
+    color: var(--fg-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all var(--dur-fast) ease;
+  }
+  .preset-chip:hover { color: var(--fg-primary); border-color: var(--border-2); }
+  .preset-chip.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+    font-weight: 600;
+  }
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label {
+    font-size: 11.5px;
+    color: var(--fg-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .progress-track {
+    width: 110px;
+    height: 6px;
+    border-radius: var(--r-pill);
+    background: var(--bg-subtle);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--accent-solid);
+    border-radius: var(--r-pill);
+    transition: width 180ms ease;
+  }
+
+  /* =========================================================
+     Graphical-Style Token Inspector Drawer
+     ========================================================= */
+  .spec-drawer {
+    width: 0;
+    overflow: hidden;
+    background: var(--bg-shell);
+    border-left: 0 solid var(--border-1);
+    transition: width var(--dur-mid) var(--ease-fluent);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .spec-drawer.open { width: 304px; border-left-width: 1px; }
+  .spec-inner {
+    width: 304px;
+    padding: 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .spec-block {
+    background: var(--bg-card);
+    border: 1px solid var(--border-1);
+    border-radius: var(--r-md);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .spec-heading {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--fg-tertiary);
+  }
+  .neutral-ramp {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+  }
+  .ramp-cell {
+    height: 22px;
+    border-radius: var(--r-xs);
+    border: 1px solid var(--border-2);
+  }
+  .swatch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--fg-secondary);
+  }
+  .swatch-row strong, .swatch-row .mono { color: var(--fg-primary); }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 58px;
+    transform: translateX(-50%) translateY(10px);
+    background: rgba(18, 18, 22, 0.94);
+    color: #F4F4F6;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 8px 15px;
+    border-radius: var(--r-pill);
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.44);
+    backdrop-filter: blur(16px);
+    z-index: 200;
+    opacity: 0;
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-fluent);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Responsive Adaptation */
+  @media (max-width: 1020px) {
+    .sim-browser { width: 100%; height: 490px; }
+    .sim-browser-body { grid-template-columns: 1fr; }
+    .sim-docs-nav { display: none; }
+    .selection-box { left: 20px; width: calc(100% - 40px); height: 376px; }
+    .magnifier-loupe { right: 12px; bottom: 12px; }
+    .settings-body { grid-template-columns: 185px 1fr; }
+    .form-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 720px) {
+    .version-pill, .view-tab code { display: none; }
+    .settings-body { grid-template-columns: 1fr; }
+    .settings-nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-1); }
+    .nav-footer-card, .nav-rail-indicator { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="app" data-theme="dark" data-reduced-motion="false">
+
+  <!-- ==================== TOP REVIEW CHROME ==================== -->
+  <header class="review-bar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 17v5"/>
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+        </svg>
+      </div>
+      <div class="brand-name">
+        <span>PinTrans</span>
+        <span class="version-pill" data-i18n="designBadge">Phase 1 · v2 精修稿</span>
+      </div>
+    </div>
+
+    <nav class="sliding-group" id="view-tab-group" role="tablist">
+      <div class="slide-thumb" id="view-tab-thumb"></div>
+      <button class="view-tab active" data-view="capture">
+        <i data-icon="crop"></i>
+        <span data-i18n="tabCapture">截图浮层</span>
+        <code>/capture</code>
+      </button>
+      <button class="view-tab" data-view="pin">
+        <i data-icon="pin"></i>
+        <span data-i18n="tabPin">极简贴图窗</span>
+        <code>/pin</code>
+      </button>
+      <button class="view-tab" data-view="settings">
+        <i data-icon="settings"></i>
+        <span data-i18n="tabSettings">设置中心</span>
+        <code>/settings</code>
+      </button>
+    </nav>
+
+    <div class="review-actions">
+      <button class="ctrl-btn" id="btn-lang">
+        <i data-icon="globe" class="ic-sm"></i>
+        <span id="lang-label">中 / EN</span>
+      </button>
+      <button class="ctrl-btn" id="btn-theme">
+        <span id="theme-icon-slot"></span>
+        <span id="theme-label" data-i18n="themeDark">深色</span>
+      </button>
+      <button class="ctrl-btn" id="btn-spec">
+        <i data-icon="sliders" class="ic-sm"></i>
+        <span data-i18n="specBtn">主题规范</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN STAGE ==================== -->
+  <div class="stage-wrap">
+
+    <!-- =======================================================
+         VIEW 1: /capture
+         ======================================================= -->
+    <section class="view-panel active" id="view-capture">
+      <div class="win-desktop">
+        <div class="stage-mode-bar">
+          <button class="stage-mode-btn" data-capstate="detect"><i data-icon="scan" class="ic-sm"></i><span data-i18n="capStateDetect">1. 智能探测 + 放大镜</span></button>
+          <button class="stage-mode-btn" data-capstate="annotate"><i data-icon="pen" class="ic-sm"></i><span data-i18n="capStateAnnotate">2. 矢量标注</span></button>
+          <button class="stage-mode-btn" data-capstate="ocr"><i data-icon="textSelect" class="ic-sm"></i><span data-i18n="capStateOcr">3. 原位 OCR 选字</span></button>
+          <button class="stage-mode-btn active" data-capstate="translate"><i data-icon="languages" class="ic-sm"></i><span data-i18n="capStateTranslate">4. 原位覆盖翻译</span></button>
+          <div class="stage-sep"></div>
+          <button class="stage-mode-btn" id="btn-replay-scan" title="Replay Scan Animation">
+            <i data-icon="sparkles" class="ic-sm"></i>
+            <span data-i18n="replayScan">重播扫光揭幕</span>
+          </button>
+        </div>
+
+        <div class="capture-scene">
+          <div class="sim-browser">
+            <div class="window-detect-outline" id="detect-outline">
+              <div class="window-detect-tag">
+                <i data-icon="appWindow" class="ic-sm" style="color:#60CDFF;"></i>
+                <span class="mono">Edge · API Reference · 960 × 540 (150% DPI)</span>
+              </div>
+            </div>
+
+            <div class="sim-browser-clip">
+              <div class="sim-browser-bar">
+                <div class="sim-tab">
+                  <span style="width:7px;height:7px;border-radius:50%;background:#38BDF8;"></span>
+                  <span>Tauri v2 · Architecture Docs</span>
+                </div>
+                <div class="sim-url mono">https://docs.pintrans.dev/v2/runtime-overview</div>
+              </div>
+
+              <div class="sim-browser-body">
+                <aside class="sim-docs-nav">
+                  <div style="font-size:11px;font-weight:700;opacity:0.55;padding:0 10px;letter-spacing:0.05em;">DOCUMENTATION</div>
+                  <div class="sim-docs-nav-item">Getting Started</div>
+                  <div class="sim-docs-nav-item active">Core Runtime &amp; IPC</div>
+                  <div class="sim-docs-nav-item">Multi-Monitor DPI</div>
+                  <div class="sim-docs-nav-item">ONNX Offline OCR</div>
+                  <div class="sim-docs-nav-item">Translation Providers</div>
+                  <div class="sim-docs-nav-item">Windows DPAPI Security</div>
+                </aside>
+                <div style="padding:24px;opacity:0.22;font-size:12px;">Background document area dimmed under capture overlay...</div>
+              </div>
+            </div>
+
+            <!-- ============ SELECTION BOUNDING BOX ============ -->
+            <div class="selection-box" id="selection-box">
+              <div class="sel-handle nw"></div><div class="sel-handle n"></div><div class="sel-handle ne"></div>
+              <div class="sel-handle e"></div><div class="sel-handle se"></div><div class="sel-handle s"></div>
+              <div class="sel-handle sw"></div><div class="sel-handle w"></div>
+
+              <div class="sel-size-badge mono">
+                <span>692 × 412</span>
+                <span style="opacity:0.35;">|</span>
+                <span style="color:#60CDFF;" id="sel-mode-tag">原位翻译预览</span>
+              </div>
+
+              <!-- Contextual Top Bar: Translate -->
+              <div class="sel-top-bar visible" id="translate-top-bar">
+                <select class="fluent-select-mini" id="cap-lang-pair">
+                  <option value="en-zh">自动 (英) → 简体中文</option>
+                  <option value="zh-en">中文 → English</option>
+                  <option value="en-ja">自动 (英) → 日本語</option>
+                </select>
+                <span class="status-pill blue" style="font-size:10.5px;">免费通道 · 192ms</span>
+                <div class="tb-sep"></div>
+                <button class="tb-btn" id="btn-compare-orig" style="height:26px;padding:0 9px;font-size:11.5px;" data-tip="按住或点击切换原图 (Space)">
+                  <i data-icon="compare" class="ic-sm"></i>
+                  <span id="compare-label" data-i18n="compareOrig">按住对比原图</span>
+                </button>
+              </div>
+
+              <!-- Contextual Top Bar: OCR -->
+              <div class="sel-top-bar" id="ocr-top-bar">
+                <span class="status-pill green" style="font-size:10.5px;"><i class="dot-live"></i> PaddleOCR 离线 · 36ms</span>
+                <span style="color:var(--fg-secondary);font-size:11.5px;" id="ocr-count-label">已选中 2 / 6 处文本</span>
+                <div class="tb-sep"></div>
+                <button class="tb-btn" id="btn-ocr-copy-sel" style="height:26px;padding:0 9px;font-size:11.5px;background:var(--accent-soft);color:var(--accent);">
+                  <i data-icon="copy" class="ic-sm"></i>
+                  <span data-i18n="copySelected">复制选中</span>
+                </button>
+                <button class="tb-btn" id="btn-ocr-copy-all" style="height:26px;padding:0 9px;font-size:11.5px;">
+                  <span data-i18n="copyAll">复制全部</span>
+                </button>
+              </div>
+
+              <!-- ORIGINAL CAPTURE CONTENT -->
+              <div class="doc-capture-surface" id="capture-surface">
+                <div class="doc-hero">
+                  <div class="doc-hero-kicker">ARCHITECTURE GUIDE · v2.0</div>
+                  <div class="doc-hero-title">Zero-Latency Screen Capture &amp; In-Place Translation</div>
+                  <div class="doc-hero-sub">Pre-warmed WebView overlay captures physical DPI pixels across mixed-scale monitors and renders crisp translations directly over source text.</div>
+                </div>
+
+                <div class="doc-grid">
+                  <div class="doc-feature-box">
+                    <div class="doc-feature-title">Offline PaddleOCR Engine</div>
+                    <div class="doc-feature-desc">Built-in ONNX Runtime executes ch_PP-OCRv4 locally with zero cloud upload and instant paragraph clustering.</div>
+                  </div>
+                  <div class="doc-feature-box">
+                    <div class="doc-feature-title">Decoupled Provider Pipeline</div>
+                    <div class="doc-feature-desc">Switch freely between free built-in channels, OpenAI-compatible LLMs, local Ollama, or DeepL APIs.</div>
+                  </div>
+                </div>
+
+                <div class="doc-code-box mono">
+                  <div>
+                    <span class="doc-code-comment">// Encrypted via Windows DPAPI before disk persistence</span><br/>
+                    <span class="doc-code-key">const</span> apiKey = <span class="doc-code-str">"sk-proj-94f8a21c7e8b40d1a9"</span>;
+                  </div>
+                  <span style="font-size:10.5px;padding:3px 8px;border-radius:4px;background:rgba(56,189,248,0.16);color:#7DD3FC;">DPAPI</span>
+                </div>
+
+                <div class="doc-footer-note">
+                  <strong>Privacy First:</strong> PinTrans never stores screenshot or translation history on disk. Closing a pin destroys its WebView immediately.
+                </div>
+
+                <!-- Scan beam for directional reveal -->
+                <div class="scan-beam" id="cap-scan-beam"></div>
+
+                <!-- LAYER A: WECHAT-STYLE IN-PLACE TRANSLATION OVERLAY -->
+                <div class="inplace-translate-layer visible" id="inplace-translate-layer">
+                  <div class="tr-patch frosted" style="left:32px;top:29px;width:626px;height:95px;gap:3px;">
+                    <div style="font-size:10.5px;font-weight:600;color:#7DD3FC;letter-spacing:0.04em;" data-tr="kicker">架构指南 · v2.0</div>
+                    <div style="font-size:18px;font-weight:700;letter-spacing:-0.01em;color:#FFFFFF;" data-tr="title">零延迟屏幕捕获与原位覆盖翻译</div>
+                    <div style="font-size:12.5px;color:rgba(241,245,249,0.94);line-height:1.45;" data-tr="sub">预热 WebView 浮层可跨混合 DPI 显示器精确捕获物理像素，并在原文对应位置直接重绘清晰译文。</div>
+                  </div>
+                  <div class="tr-patch solid-light" style="left:30px;top:155px;width:298px;height:68px;gap:3px;">
+                    <div style="font-size:13px;font-weight:700;color:#0F172A;" data-tr="f1t">离线 PaddleOCR 识别引擎</div>
+                    <div style="font-size:12px;color:#475569;line-height:1.48;" data-tr="f1d">内置 ONNX Runtime 本地运行 ch_PP-OCRv4 模型，无需上传云端即可实现极速段落聚类识别。</div>
+                  </div>
+                  <div class="tr-patch solid-light" style="left:360px;top:155px;width:298px;height:68px;gap:3px;">
+                    <div style="font-size:13px;font-weight:700;color:#0F172A;" data-tr="f2t">解耦式翻译引擎管线</div>
+                    <div style="font-size:12px;color:#475569;line-height:1.48;" data-tr="f2d">可在内置免 Key 免费通道、OpenAI 兼容大模型、本地 Ollama 及 DeepL 等传统接口间自由切换。</div>
+                  </div>
+                  <div class="tr-patch solid-dark mono" style="left:31px;top:256px;width:446px;height:20px;font-size:11.5px;">
+                    <span data-tr="comment">// 写入磁盘前通过 Windows DPAPI 自动加密保护</span>
+                  </div>
+                  <div class="tr-patch solid-blue" style="left:30px;top:325px;width:632px;height:36px;font-size:12px;line-height:1.45;">
+                    <div data-tr="note"><strong>隐私优先：</strong>PinTrans 绝不在本地保存截图或翻译历史记录，关闭贴图即彻底销毁并释放对应 WebView。</div>
+                  </div>
+                </div>
+
+                <!-- LAYER B: WECHAT-STYLE INTERACTIVE OCR LAYER -->
+                <div class="ocr-layer" id="ocr-layer">
+                  <div class="ocr-box selected" style="left:34px;top:49px;width:468px;height:27px;"></div>
+                  <div class="ocr-box selected" style="left:34px;top:79px;width:552px;height:38px;"></div>
+                  <div class="ocr-box" style="left:30px;top:156px;width:296px;height:66px;"></div>
+                  <div class="ocr-box" style="left:360px;top:156px;width:296px;height:66px;"></div>
+                  <div class="ocr-box" style="left:32px;top:276px;width:368px;height:20px;"></div>
+                  <div class="ocr-box" style="left:31px;top:326px;width:626px;height:34px;"></div>
+                </div>
+
+                <!-- LAYER C: INDEPENDENT VECTOR ANNOTATION LAYER -->
+                <svg class="annotation-layer" id="annotation-layer" viewBox="0 0 692 412" fill="none">
+                  <rect id="anno-rect" x="18" y="145" width="320" height="88" rx="9" stroke="#D92B3A" stroke-width="3" fill="rgba(217,43,58,0.04)"/>
+                  <path id="anno-arrow" d="M532 226 C567 232, 590 245, 610 263" stroke="#D92B3A" stroke-width="3.2" stroke-linecap="round"/>
+                  <polygon id="anno-arrow-head" points="617,269 602,266 611,254" fill="#D92B3A"/>
+                  <g id="anno-mosaic">
+                    <rect x="152" y="275" width="210" height="20" rx="3" fill="#1E293B"/>
+                    <rect x="154" y="277" width="12" height="8" fill="#64748B"/><rect x="166" y="277" width="12" height="8" fill="#334155"/>
+                    <rect x="178" y="277" width="12" height="8" fill="#94A3B8"/><rect x="190" y="277" width="12" height="8" fill="#475569"/>
+                    <rect x="202" y="277" width="12" height="8" fill="#CBD5E1"/><rect x="214" y="277" width="12" height="8" fill="#334155"/>
+                    <rect x="226" y="277" width="12" height="8" fill="#64748B"/><rect x="238" y="277" width="12" height="8" fill="#94A3B8"/>
+                    <rect x="250" y="277" width="12" height="8" fill="#475569"/><rect x="262" y="277" width="12" height="8" fill="#CBD5E1"/>
+                    <rect x="274" y="277" width="12" height="8" fill="#64748B"/><rect x="286" y="277" width="12" height="8" fill="#334155"/>
+                    <rect x="298" y="277" width="12" height="8" fill="#94A3B8"/><rect x="310" y="277" width="12" height="8" fill="#475569"/>
+                    <rect x="322" y="277" width="12" height="8" fill="#CBD5E1"/><rect x="334" y="277" width="12" height="8" fill="#64748B"/>
+                    <rect x="346" y="277" width="14" height="8" fill="#475569"/>
+                    <rect x="154" y="285" width="12" height="8" fill="#334155"/><rect x="166" y="285" width="12" height="8" fill="#94A3B8"/>
+                    <rect x="178" y="285" width="12" height="8" fill="#475569"/><rect x="190" y="285" width="12" height="8" fill="#CBD5E1"/>
+                    <rect x="202" y="285" width="12" height="8" fill="#64748B"/><rect x="214" y="285" width="12" height="8" fill="#94A3B8"/>
+                    <rect x="226" y="285" width="12" height="8" fill="#334155"/><rect x="238" y="285" width="12" height="8" fill="#64748B"/>
+                    <rect x="250" y="285" width="12" height="8" fill="#CBD5E1"/><rect x="262" y="285" width="12" height="8" fill="#475569"/>
+                    <rect x="274" y="285" width="12" height="8" fill="#334155"/><rect x="286" y="285" width="12" height="8" fill="#94A3B8"/>
+                    <rect x="298" y="285" width="12" height="8" fill="#64748B"/><rect x="310" y="285" width="12" height="8" fill="#CBD5E1"/>
+                    <rect x="322" y="285" width="12" height="8" fill="#475569"/><rect x="334" y="285" width="12" height="8" fill="#334155"/>
+                    <rect x="346" y="285" width="14" height="8" fill="#94A3B8"/>
+                  </g>
+                  <g id="anno-text">
+                    <rect x="444" y="206" width="96" height="24" rx="5" fill="#D92B3A"/>
+                    <text x="492" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="600" font-family="Segoe UI, Microsoft YaHei UI, sans-serif">密钥已脱敏</text>
+                  </g>
+                </svg>
+              </div>
+
+              <!-- Pixel Magnifier Loupe -->
+              <div class="magnifier-loupe" id="magnifier-loupe">
+                <div class="mag-grid"><div class="mag-crosshair"></div></div>
+                <div class="mag-info mono">
+                  <div class="mag-row"><span style="opacity:0.6;">POS</span><span>914, 462</span></div>
+                  <div class="mag-row"><span><i class="mag-swatch"></i>HEX</span><span>#1E3A8A</span></div>
+                  <div style="font-size:9.5px;color:#94A3B8;">C 复制色值 · Shift 切换</div>
+                </div>
+              </div>
+
+              <!-- Floating Bottom Main Toolbar + Annotation Subbar -->
+              <div class="capture-toolbar-stack">
+                <div class="context-bar" id="annotate-subbar">
+                  <button class="stroke-btn" data-stroke="2" data-tip="细描边"><span style="width:4px;height:4px;"></span></button>
+                  <button class="stroke-btn active" data-stroke="3" data-tip="标准描边"><span style="width:7px;height:7px;"></span></button>
+                  <button class="stroke-btn" data-stroke="5" data-tip="粗描边"><span style="width:10px;height:10px;"></span></button>
+                  <div class="tb-sep"></div>
+                  <span class="color-dot active" data-color="#D92B3A" style="background:#D92B3A;"></span>
+                  <span class="color-dot" data-color="#F7630C" style="background:#F7630C;"></span>
+                  <span class="color-dot" data-color="#EAB308" style="background:#EAB308;"></span>
+                  <span class="color-dot" data-color="#0F7B0F" style="background:#0F7B0F;"></span>
+                  <span class="color-dot" data-color="#0067C0" style="background:#0067C0;"></span>
+                  <span class="color-dot" data-color="#FFFFFF" style="background:#FFFFFF;"></span>
+                  <div class="tb-sep"></div>
+                  <span style="font-size:11.5px;color:var(--fg-secondary);" data-i18n="vectorHint">独立矢量图层，不破坏原图 OCR</span>
+                </div>
+
+                <div class="fluent-toolbar">
+                  <button class="tb-btn anno-tool" data-tool="rect" data-tip="矩形  R"><i data-icon="square"></i></button>
+                  <button class="tb-btn anno-tool" data-tool="arrow" data-tip="箭头  A"><i data-icon="arrowUpRight"></i></button>
+                  <button class="tb-btn anno-tool" data-tool="mosaic" data-tip="马赛克  M"><i data-icon="grid"></i></button>
+                  <button class="tb-btn anno-tool" data-tool="text" data-tip="文字  T"><i data-icon="type"></i></button>
+                  <button class="tb-btn" data-tip="撤销  Ctrl+Z" onclick="showToast(t('toastUndo'))"><i data-icon="undo"></i></button>
+
+                  <div class="tb-sep"></div>
+
+                  <button class="tb-btn ai-pill" id="tb-ocr" data-tip="原位划选文字  O">
+                    <i data-icon="textSelect"></i>
+                    <span>OCR</span>
+                  </button>
+                  <button class="tb-btn ai-pill active" id="tb-translate" data-tip="原位覆盖翻译  T">
+                    <i data-icon="languages"></i>
+                    <span data-i18n="btnTranslate">翻译</span>
+                  </button>
+
+                  <div class="tb-sep"></div>
+
+                  <button class="tb-btn" id="tb-pin" data-tip="贴图到屏幕  F3">
+                    <i data-icon="pin"></i>
+                    <span data-i18n="btnPin">贴图</span>
+                  </button>
+                  <button class="tb-btn" data-tip="保存图片  Ctrl+S" onclick="showToast(t('toastSaved'))"><i data-icon="save"></i></button>
+                  <button class="tb-btn close-x" data-tip="退出  Esc" onclick="showToast(t('toastClosed'))"><i data-icon="x"></i></button>
+                  <button class="tb-btn primary-check" data-tip="复制到剪贴板  Enter" onclick="showToast(t('toastCopiedImg'))">
+                    <i data-icon="check"></i>
+                    <span data-i18n="btnCopy">复制</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =======================================================
+         VIEW 2: /pin
+         ======================================================= -->
+    <section class="view-panel" id="view-pin">
+      <div class="win-desktop pin-workspace" id="pin-workspace">
+
+        <div class="stage-mode-bar">
+          <button class="stage-mode-btn active" id="pin-ctrl-hover"><i data-icon="eye" class="ic-sm"></i><span data-i18n="pinShowHover">悬停微胶囊</span></button>
+          <button class="stage-mode-btn" id="pin-ctrl-menu"><i data-icon="menu" class="ic-sm"></i><span data-i18n="pinShowMenu">Fluent 右键菜单</span></button>
+          <button class="stage-mode-btn" id="pin-ctrl-ocr"><i data-icon="textSelect" class="ic-sm"></i><span data-i18n="pinToggleOcr">贴图内二次 OCR</span></button>
+          <div class="stage-sep"></div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-secondary);padding:0 6px;">
+            <span data-i18n="zoom">缩放</span>
+            <input type="range" id="pin-zoom-slider" min="70" max="125" value="100" style="width:66px;accent-color:var(--accent);" />
+            <span class="mono" id="pin-zoom-readout" style="min-width:34px;color:var(--fg-primary);">100%</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-secondary);padding:0 6px;">
+            <span data-i18n="opacity">透明度</span>
+            <input type="range" id="pin-opacity-slider" min="35" max="100" value="100" style="width:62px;accent-color:var(--accent);" />
+            <span class="mono" id="pin-opacity-readout" style="min-width:34px;color:var(--fg-primary);">100%</span>
+          </label>
+        </div>
+
+        <!-- Background Work Window -->
+        <div class="bg-ide-mock">
+          <div class="bg-ide-top">
+            <i data-icon="code" class="ic-sm"></i>
+            <span style="font-weight:600;color:var(--desk-win-fg);">src-tauri/src/layout/cluster.rs</span>
+            <span>— Visual Studio Code</span>
+          </div>
+          <div class="bg-ide-code mono">
+            <div><span style="color:#C084FC;">pub fn</span> <span style="color:#60CDFF;">cluster_paragraphs</span>(lines: &amp;[OcrLine]) -&gt; Vec&lt;OcrParagraph&gt; {</div>
+            <div style="padding-left:18px;">// Group adjacent OCR lines by baseline alignment &amp; background delta</div>
+            <div style="padding-left:18px;"><span style="color:#C084FC;">let mut</span> paragraphs = Vec::new();</div>
+            <div style="padding-left:18px;"><span style="color:#C084FC;">for</span> line <span style="color:#C084FC;">in</span> lines {</div>
+            <div style="padding-left:36px;"><span style="color:#C084FC;">if</span> can_merge(&amp;paragraphs, line) { ... }</div>
+            <div style="padding-left:18px;">}</div>
+            <div style="padding-left:18px;">paragraphs</div>
+            <div>}</div>
+          </div>
+        </div>
+
+        <!-- PRIMARY PIN WINDOW (Translated Image Pin) -->
+        <div class="pin-window focused force-hover" id="main-pin" style="left: 162px; top: 108px; width: 544px;">
+          <div class="pin-frame">
+            <div class="pin-lang-tag" id="pin-status-tag">译图 · 简体中文</div>
+
+            <div class="pin-hover-pill">
+              <button class="pin-pill-btn active" id="pin-toggle-trans">
+                <i data-icon="compare" class="ic-sm"></i>
+                <span id="pin-toggle-text">译图 ⇄ 原图</span>
+              </button>
+              <button class="pin-pill-btn" id="pin-quick-ocr">
+                <i data-icon="textSelect" class="ic-sm"></i>
+                <span>OCR</span>
+              </button>
+              <button class="pin-pill-btn close-pin" onclick="showToast(t('toastPinClosed'))">
+                <i data-icon="x" class="ic-sm"></i>
+              </button>
+            </div>
+
+            <div class="pin-hud mono" id="pin-hud"><span id="pin-hud-text">100%</span></div>
+
+            <div style="position:relative;padding:16px 18px;background:#FFFFFF;color:#18191D;display:flex;flex-direction:column;gap:11px;">
+              <div class="doc-hero" style="padding:13px 15px;">
+                <div class="doc-hero-kicker" style="font-size:10px;">ARCHITECTURE GUIDE · v2.0</div>
+                <div class="doc-hero-title" style="font-size:16px;">Zero-Latency Screen Capture &amp; In-Place Translation</div>
+                <div class="doc-hero-sub" style="font-size:11.5px;">Pre-warmed WebView overlay captures physical DPI pixels across mixed-scale monitors.</div>
+              </div>
+
+              <div class="doc-grid" style="gap:10px;">
+                <div class="doc-feature-box" style="padding:9px 11px;">
+                  <div class="doc-feature-title" style="font-size:12px;">Offline PaddleOCR Engine</div>
+                  <div class="doc-feature-desc" style="font-size:11px;">Local ONNX Runtime with zero cloud upload and paragraph clustering.</div>
+                </div>
+                <div class="doc-feature-box" style="padding:9px 11px;">
+                  <div class="doc-feature-title" style="font-size:12px;">Decoupled Provider Pipeline</div>
+                  <div class="doc-feature-desc" style="font-size:11px;">Switch freely between free channels, OpenAI-compatible LLMs, or Ollama.</div>
+                </div>
+              </div>
+
+              <div class="scan-beam" id="pin-scan-beam"></div>
+
+              <div class="inplace-translate-layer visible" id="pin-trans-layer">
+                <div class="tr-patch frosted" style="left:28px;top:24px;width:488px;height:78px;gap:2px;">
+                  <div style="font-size:10px;font-weight:600;color:#7DD3FC;">架构指南 · v2.0</div>
+                  <div style="font-size:16px;font-weight:700;color:#FFFFFF;">零延迟屏幕捕获与原位覆盖翻译</div>
+                  <div style="font-size:11.5px;color:rgba(241,245,249,0.92);">预热 WebView 浮层可跨混合 DPI 显示器精确捕获物理像素。</div>
+                </div>
+                <div class="tr-patch solid-light" style="left:26px;top:127px;width:234px;height:58px;gap:2px;">
+                  <div style="font-size:12px;font-weight:700;">离线 PaddleOCR 识别引擎</div>
+                  <div style="font-size:11px;color:#475569;line-height:1.45;">本地 ONNX Runtime 离线识别，无需上传云端并支持自动段落聚类。</div>
+                </div>
+                <div class="tr-patch solid-light" style="left:282px;top:127px;width:234px;height:58px;gap:2px;">
+                  <div style="font-size:12px;font-weight:700;">解耦式翻译引擎管线</div>
+                  <div style="font-size:11px;color:#475569;line-height:1.45;">可在免费内置通道、OpenAI 兼容大模型或本地 Ollama 间自由切换。</div>
+                </div>
+              </div>
+
+              <div class="ocr-layer" id="pin-ocr-layer">
+                <div class="ocr-box selected" style="left:30px;top:40px;width:392px;height:23px;"></div>
+                <div class="ocr-box" style="left:30px;top:67px;width:442px;height:28px;"></div>
+                <div class="ocr-box selected" style="left:27px;top:128px;width:230px;height:54px;"></div>
+                <div class="ocr-box" style="left:283px;top:128px;width:230px;height:54px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Fluent Win11 Right-Click Context Menu -->
+          <div class="fluent-menu" id="pin-context-menu" style="right: -196px; top: 44px;">
+            <button class="menu-item" id="menu-toggle-orig">
+              <span class="menu-item-left"><i data-icon="compare"></i><span data-i18n="menuSwitchOrig">切换原图 / 译图</span></span>
+              <span class="menu-shortcut">Tab</span>
+            </button>
+            <button class="menu-item" id="menu-pin-ocr">
+              <span class="menu-item-left"><i data-icon="textSelect"></i><span data-i18n="menuOcr">OCR 识别选字</span></span>
+              <span class="menu-shortcut">O</span>
+            </button>
+            <button class="menu-item" onclick="showToast(t('toastRetranslate'))">
+              <span class="menu-item-left"><i data-icon="languages"></i><span data-i18n="menuRetranslate">切换译文语种</span></span>
+              <i data-icon="chevronRight" class="ic-sm" style="color:var(--fg-tertiary);"></i>
+            </button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" onclick="showToast(t('toastCopiedImg'))">
+              <span class="menu-item-left"><i data-icon="copy"></i><span data-i18n="menuCopyImg">复制图片</span></span>
+              <span class="menu-shortcut">Ctrl+C</span>
+            </button>
+            <button class="menu-item" onclick="showToast(t('toastSaved'))">
+              <span class="menu-item-left"><i data-icon="save"></i><span data-i18n="menuSaveAs">另存为...</span></span>
+              <span class="menu-shortcut">Ctrl+S</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" id="menu-reset-view">
+              <span class="menu-item-left"><i data-icon="rotateCcw"></i><span data-i18n="menuReset">重置缩放与透明度</span></span>
+              <span class="menu-shortcut">1:1</span>
+            </button>
+            <button class="menu-item danger" onclick="showToast(t('toastPinClosed'))">
+              <span class="menu-item-left"><i data-icon="x"></i><span data-i18n="menuClose">关闭贴图</span></span>
+              <span class="menu-shortcut">Esc</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- SECONDARY MINIMALIST PIN (Completely Borderless When Idle) -->
+        <div class="pin-window" style="right: 52px; bottom: 72px; width: 256px;">
+          <div class="pin-frame" style="background:#0F172A;color:#E2E8F0;padding:12px 14px;">
+            <div class="pin-hover-pill">
+              <button class="pin-pill-btn" onclick="showToast(t('toastPinOcr'))"><i data-icon="textSelect" class="ic-sm"></i><span>OCR</span></button>
+              <button class="pin-pill-btn close-pin" onclick="showToast(t('toastPinClosed'))"><i data-icon="x" class="ic-sm"></i></button>
+            </div>
+            <div style="font-size:10.5px;color:#38BDF8;font-weight:600;margin-bottom:5px;" class="mono">HTTP 200 · /v1/translate</div>
+            <div class="mono" style="font-size:11px;line-height:1.5;color:#CBD5E1;">
+              { "provider": "edge_free",<br/>
+              &nbsp;&nbsp;"paragraphs": 5,<br/>
+              &nbsp;&nbsp;"latency_ms": 184 }
+            </div>
+          </div>
+        </div>
+
+        <!-- Simulated Win11 Taskbar & System Tray Menu -->
+        <div class="win-taskbar">
+          <div class="taskbar-hint" data-i18n="pinHint">支持拖拽贴图窗、滚轮缩放、Ctrl+滚轮调透明度、右键呼出菜单；点击右下角可预览系统托盘菜单</div>
+          <div class="tray-area">
+            <div style="position:relative;">
+              <button class="tray-icon-btn" id="btn-tray-toggle">
+                <span class="brand-mark" style="width:18px;height:18px;border-radius:4px;">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+                </span>
+                <span data-i18n="trayLabel">PinTrans 托盘</span>
+              </button>
+
+              <div class="fluent-menu" id="tray-menu" style="right: 0; bottom: 40px; width: 214px;">
+                <button class="menu-item" onclick="switchView('capture')">
+                  <span class="menu-item-left"><i data-icon="crop"></i><span data-i18n="trayCapture">区域截图</span></span>
+                  <span class="menu-shortcut">F1</span>
+                </button>
+                <button class="menu-item" onclick="switchView('capture'); setCaptureState('translate')">
+                  <span class="menu-item-left"><i data-icon="languages"></i><span data-i18n="trayTrans">截图并翻译</span></span>
+                  <span class="menu-shortcut">Alt+F1</span>
+                </button>
+                <button class="menu-item" onclick="switchView('capture'); setCaptureState('ocr')">
+                  <span class="menu-item-left"><i data-icon="textSelect"></i><span data-i18n="trayOcr">截图并 OCR</span></span>
+                  <span class="menu-shortcut">Ctrl+Shift+O</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-item" onclick="switchView('settings')">
+                  <span class="menu-item-left"><i data-icon="settings"></i><span data-i18n="traySettings">设置中心...</span></span>
+                </button>
+                <button class="menu-item danger" onclick="showToast(t('toastQuit'))">
+                  <span class="menu-item-left"><i data-icon="power"></i><span data-i18n="trayQuit">退出 PinTrans</span></span>
+                </button>
+              </div>
+            </div>
+            <span class="mono" style="font-size:11.5px;color:var(--fg-secondary);">14:28</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =======================================================
+         VIEW 3: /settings
+         ======================================================= -->
+    <section class="view-panel" id="view-settings">
+      <div class="win-desktop settings-stage">
+        <div class="win-settings-window">
+          <div class="win-titlebar">
+            <div class="win-title-left">
+              <div class="brand-mark" style="width:18px;height:18px;border-radius:4px;">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+              </div>
+              <span data-i18n="settingsWinTitle">PinTrans 设置</span>
+            </div>
+            <div class="win-caption-btns">
+              <div class="win-cap"><i data-icon="minus" class="ic-sm"></i></div>
+              <div class="win-cap"><i data-icon="square" class="ic-sm"></i></div>
+              <div class="win-cap close"><i data-icon="x" class="ic-sm"></i></div>
+            </div>
+          </div>
+
+          <div class="settings-body">
+            <!-- Left Navigation Rail with Animated Accent Indicator -->
+            <aside class="settings-nav" id="settings-nav">
+              <div class="nav-rail-indicator" id="nav-rail-indicator"></div>
+              <button class="nav-item active" data-pane="general" data-idx="0"><i data-icon="layoutGrid"></i><span data-i18n="navGeneral">常规与外观</span></button>
+              <button class="nav-item" data-pane="shortcuts" data-idx="1"><i data-icon="keyboard"></i><span data-i18n="navShortcuts">快捷键</span></button>
+              <button class="nav-item" data-pane="ocr" data-idx="2"><i data-icon="textSelect"></i><span data-i18n="navOcr">OCR 引擎与模型</span></button>
+              <button class="nav-item" data-pane="translate" data-idx="3"><i data-icon="languages"></i><span data-i18n="navTranslate">翻译服务</span></button>
+              <button class="nav-item" data-pane="about" data-idx="4"><i data-icon="info"></i><span data-i18n="navAbout">关于与隐私</span></button>
+
+              <div class="nav-footer-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <strong style="color:var(--fg-primary);">PinTrans</strong>
+                  <span class="mono" style="font-size:10.5px;">v1.0.0</span>
+                </div>
+                <span data-i18n="navFooterNote">零历史记录 · MIT 开源</span>
+              </div>
+            </aside>
+
+            <main class="settings-content">
+
+              <!-- PANE 1: GENERAL & APPEARANCE -->
+              <div class="settings-pane active" id="pane-general">
+                <h2 class="pane-title" data-i18n="navGeneral">常规与外观</h2>
+                <p class="pane-subtitle" data-i18n="generalSub">配置系统集成行为、界面主题与显示语言</p>
+
+                <div class="section-label" data-i18n="secAppearance">主题与语言</div>
+                <div class="setting-group">
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="contrast"></i></div>
+                      <div>
+                        <div class="setting-title" data-i18n="themeModeTitle">应用主题</div>
+                        <div class="setting-desc" data-i18n="themeModeDesc">Windows 11 Fluent 极简风，支持跟随系统深浅色</div>
+                      </div>
+                    </div>
+                    <div class="sliding-group" id="settings-theme-seg">
+                      <div class="slide-thumb" id="theme-seg-thumb"></div>
+                      <button class="view-tab" style="padding:4px 10px;font-size:12px;" data-set-theme="system" data-i18n="themeSystem">跟随系统</button>
+                      <button class="view-tab" style="padding:4px 10px;font-size:12px;" data-set-theme="light" data-i18n="themeLight">浅色</button>
+                      <button class="view-tab active" style="padding:4px 10px;font-size:12px;" data-set-theme="dark" data-i18n="themeDark">深色</button>
+                    </div>
+                  </div>
+
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="globe"></i></div>
+                      <div>
+                        <div class="setting-title" data-i18n="uiLangTitle">界面语言</div>
+                        <div class="setting-desc" data-i18n="uiLangDesc">切换设置中心、工具栏与右键菜单语言</div>
+                      </div>
+                    </div>
+                    <select class="f-select" id="settings-lang-select">
+                      <option value="zh">简体中文 (zh-CN)</option>
+                      <option value="en">English (en-US)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="section-label" data-i18n="secSystem">启动与截图体验</div>
+                <div class="setting-group">
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="zap"></i></div>
+                      <div>
+                        <div class="setting-title" data-i18n="autoStartTitle">开机自动启动</div>
+                        <div class="setting-desc" data-i18n="autoStartDesc">登录 Windows 后静默常驻系统托盘，预热截图浮层</div>
+                      </div>
+                    </div>
+                    <button class="fluent-toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="appWindow"></i></div>
+                      <div>
+                        <div class="setting-title" data-i18n="winDetectTitle">智能窗口探测</div>
+                        <div class="setting-desc" data-i18n="winDetectDesc">截图时自动识别并高亮鼠标悬停的窗口边界（兼容混合 DPI）</div>
+                      </div>
+                    </div>
+                    <button class="fluent-toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="search"></i></div>
+                      <div>
+                        <div class="setting-title" data-i18n="magTitle">像素放大镜与取色器</div>
+                        <div class="setting-desc" data-i18n="magDesc">选区精调时实时显示像素网格、物理坐标与 HEX/RGB 色值</div>
+                      </div>
+                    </div>
+                    <button class="fluent-toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                </div>
+
+                <div class="info-bar">
+                  <i data-icon="shieldCheck"></i>
+                  <span data-i18n="privacyBanner"><strong>隐私优先：</strong>PinTrans 不建立本地历史数据库，所有截图与译图仅留存于当前剪贴板或屏幕活动贴图中，关闭即释放。</span>
+                </div>
+              </div>
+
+              <!-- PANE 2: SHORTCUTS -->
+              <div class="settings-pane" id="pane-shortcuts">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                  <div>
+                    <h2 class="pane-title" data-i18n="navShortcuts">快捷键</h2>
+                    <p class="pane-subtitle" style="margin-top:2px;" data-i18n="shortcutsSub">点击键帽录制自定义全局快捷键，支持一键直达 OCR 或原位翻译</p>
+                  </div>
+                  <button class="f-btn" onclick="showToast(t('toastResetKeys'))"><i data-icon="rotateCcw" class="ic-sm"></i><span data-i18n="resetDefaults">恢复默认</span></button>
+                </div>
+
+                <div class="setting-group">
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title"><span data-i18n="hkCapture">区域截图（主快捷键）</span><span class="status-pill green"><i class="dot-live"></i> 已注册</span></div>
+                      <div class="setting-desc" data-i18n="hkCaptureDesc">瞬间冻结全屏，呼出选区、标注、OCR 与原位翻译工具栏</div>
+                    </div>
+                    <button class="keycap-btn" data-keycap>F1</button>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title" data-i18n="hkTranslate">一键截图即翻译</div>
+                      <div class="setting-desc" data-i18n="hkTranslateDesc">框选松手后自动触发原位覆盖翻译，停留浮层以便一键贴图或对比</div>
+                    </div>
+                    <button class="keycap-btn" data-keycap>Alt + F1</button>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title" data-i18n="hkOcr">一键截图即 OCR</div>
+                      <div class="setting-desc" data-i18n="hkOcrDesc">框选松手后直接进入原图划选文字高亮态</div>
+                    </div>
+                    <button class="keycap-btn" data-keycap>Ctrl + Shift + O</button>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title" data-i18n="hkPinSwitch">贴图「原图 ⇄ 译图」切换</div>
+                      <div class="setting-desc" data-i18n="hkPinSwitchDesc">焦点在译图贴图窗上时快速对比原文与译文</div>
+                    </div>
+                    <button class="keycap-btn" data-keycap>Tab</button>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title" data-i18n="hkPinClose">关闭当前贴图</div>
+                      <div class="setting-desc" data-i18n="hkPinCloseDesc">同时支持鼠标左键双击贴图窗快速关闭</div>
+                    </div>
+                    <button class="keycap-btn" data-keycap>Esc</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- PANE 3: OCR ENGINE & MODELS (LobeHub-Style Uniform Brand Containers) -->
+              <div class="settings-pane" id="pane-ocr">
+                <h2 class="pane-title" data-i18n="navOcr">OCR 引擎与模型</h2>
+                <p class="pane-subtitle" data-i18n="ocrSub">解耦式 OcrProvider 架构：内置离线中英模型开箱即用，按需扩展多语种与本机增强</p>
+
+                <div class="section-label" data-i18n="secOcrEngine">主力识别引擎</div>
+                <div class="setting-group">
+                  <div class="setting-card selectable selected" data-ocr-engine="paddle">
+                    <div class="setting-info">
+                      <div class="brand-badge-sq" data-brand="paddle"></div>
+                      <div>
+                        <div class="setting-title">
+                          <span>内置离线 PaddleOCR (ch_PP-OCRv4)</span>
+                          <span class="status-pill blue" data-i18n="badgeRecommended">推荐 · 开箱即用</span>
+                        </div>
+                        <div class="setting-desc" data-i18n="paddleDesc">基于 Rust ONNX Runtime 本地推理，随安装包内置中英文模型，完全离线无隐私风险</div>
+                      </div>
+                    </div>
+                    <span class="status-pill green"><i class="dot-live"></i> 使用中</span>
+                  </div>
+
+                  <div class="setting-card selectable vertical expanded" data-ocr-engine="wechat">
+                    <div class="expander-head">
+                      <div class="setting-info">
+                        <div class="brand-badge-sq" data-brand="wechat"></div>
+                        <div>
+                          <div class="setting-title">
+                            <span data-i18n="wechatOcrTitle">本机 WeChatOCR（可选增强）</span>
+                            <span class="status-pill green" id="wechat-detect-badge"><i class="dot-live"></i> 已探测微信 4.x</span>
+                          </div>
+                          <div class="setting-desc" data-i18n="wechatOcrDesc">仅调用用户本机已安装的微信组件，绝不打包闭源 DLL；异常时自动无感降级回 PaddleOCR</div>
+                        </div>
+                      </div>
+                      <button class="f-btn" onclick="event.stopPropagation(); toggleWechatState()"><i data-icon="refreshCw" class="ic-sm"></i><span data-i18n="btnRedetect">重新探测</span></button>
+                    </div>
+                    <div class="expander-body">
+                      <div class="mono" style="font-size:11.5px;color:var(--fg-secondary);" id="wechat-path-box">
+                        C:\Program Files\Tencent\Weixin\4.0.3\wxocr.dll + mmmojo_64.dll · 自动降级保护：已开启
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="section-label" data-i18n="secModels">多语种扩展模型（按需下载）</div>
+                <div class="setting-group">
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title">中英通用模型 <span class="mono" style="font-size:11.5px;color:var(--fg-secondary);">ch_PP-OCRv4 Mobile · 12.4 MB</span></div>
+                      <div class="setting-desc">随程序内置 · SHA-256 校验通过</div>
+                    </div>
+                    <span class="status-pill green">已内置</span>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title">日语识别模型 <span class="mono" style="font-size:11.5px;color:var(--fg-secondary);">japan_PP-OCRv3 · 8.6 MB</span></div>
+                      <div class="setting-desc" id="jp-model-desc">按需下载至 %APPDATA%\PinTrans\models\</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;" id="jp-model-action">
+                      <button class="f-btn primary" onclick="simulateDownload('jp')"><i data-icon="download" class="ic-sm"></i><span>下载模型</span></button>
+                    </div>
+                  </div>
+                  <div class="setting-card">
+                    <div>
+                      <div class="setting-title">韩语识别模型 <span class="mono" style="font-size:11.5px;color:var(--fg-secondary);">korean_PP-OCRv3 · 7.9 MB</span></div>
+                      <div class="setting-desc" id="kr-model-desc">按需下载至 %APPDATA%\PinTrans\models\</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;" id="kr-model-action">
+                      <button class="f-btn" onclick="simulateDownload('kr')"><i data-icon="download" class="ic-sm"></i><span>下载模型</span></button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- PANE 4: TRANSLATION PROVIDERS (WinUI 3 Expanders + LobeHub Brand Marks) -->
+              <div class="settings-pane" id="pane-translate">
+                <h2 class="pane-title" data-i18n="navTranslate">翻译服务</h2>
+                <p class="pane-subtitle" data-i18n="transSub">支持免 Key 默认通道、OpenAI 兼容大模型（含本地 Ollama）与主流传统 API</p>
+
+                <div class="setting-card">
+                  <div class="setting-info">
+                    <div class="icon-box"><i data-icon="compare"></i></div>
+                    <div>
+                      <div class="setting-title" data-i18n="autoLangTitle">自动语种互译策略</div>
+                      <div class="setting-desc" data-i18n="autoLangDesc">非中文自动译为简体中文；中文内容自动译为英文（浮层可随时临时切换）</div>
+                    </div>
+                  </div>
+                  <span class="status-pill blue mono">Auto ↔ zh-CN / en</span>
+                </div>
+
+                <div class="section-label" data-i18n="secTransProviders">翻译通道（点击展开配置）</div>
+                <div class="setting-group">
+                  <!-- Provider 1: Free Built-in -->
+                  <div class="setting-card selectable selected" data-tr-provider="free">
+                    <div class="setting-info">
+                      <div class="brand-badge-sq" data-brand="edge"></div>
+                      <div>
+                        <div class="setting-title">
+                          <span data-i18n="freeChanTitle">内置免费通道（Edge / Google 轻量）</span>
+                          <span class="status-pill green"><i class="dot-live"></i> 默认启用 · 免 Key</span>
+                        </div>
+                        <div class="setting-desc" data-i18n="freeChanDesc">支持整图段落批量并发请求与主备线路自动故障切换</div>
+                      </div>
+                    </div>
+                    <span class="mono" style="font-size:11.5px;color:var(--success);">192 ms</span>
+                  </div>
+
+                  <!-- Provider 2: BYOK LLM Expander -->
+                  <div class="setting-card selectable vertical expanded" data-tr-provider="llm">
+                    <div class="expander-head">
+                      <div class="setting-info">
+                        <div class="brand-badge-sq" data-brand="deepseek" id="llm-active-brand"></div>
+                        <div>
+                          <div class="setting-title">
+                            <span>OpenAI 兼容大模型（BYOK）</span>
+                            <span class="status-pill blue"><i data-icon="lock" class="ic-sm" style="width:11px;height:11px;"></i> DPAPI 加密</span>
+                          </div>
+                          <div class="setting-desc">上下文连贯批量翻译，兼容主流云端模型与本地 Ollama</div>
+                        </div>
+                      </div>
+                      <button class="f-btn" onclick="event.stopPropagation(); showToast(t('toastConnOk'))"><i data-icon="activity" class="ic-sm"></i><span>测试连通性</span></button>
+                    </div>
+                    <div class="expander-body">
+                      <div class="preset-chips" id="llm-presets">
+                        <button class="preset-chip active" data-brand-id="deepseek" data-url="https://api.deepseek.com/v1" data-model="deepseek-chat"><span class="brand-chip-ic" data-brand="deepseek"></span>DeepSeek</button>
+                        <button class="preset-chip" data-brand-id="openai" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini"><span class="brand-chip-ic" data-brand="openai"></span>OpenAI</button>
+                        <button class="preset-chip" data-brand-id="gemini" data-url="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash"><span class="brand-chip-ic" data-brand="gemini"></span>Gemini</button>
+                        <button class="preset-chip" data-brand-id="qwen" data-url="https://dashscope.aliyuncs.com/compatible-mode/v1" data-model="qwen-plus"><span class="brand-chip-ic" data-brand="qwen"></span>Qwen</button>
+                        <button class="preset-chip" data-brand-id="ollama" data-url="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b"><span class="brand-chip-ic" data-brand="ollama"></span>Ollama (本地)</button>
+                      </div>
+
+                      <div class="form-grid">
+                        <div class="field">
+                          <label>Base URL</label>
+                          <input class="f-input mono" id="llm-url" value="https://api.deepseek.com/v1" onclick="event.stopPropagation()" />
+                        </div>
+                        <div class="field">
+                          <label>Model</label>
+                          <input class="f-input mono" id="llm-model" value="deepseek-chat" onclick="event.stopPropagation()" />
+                        </div>
+                        <div class="field" style="grid-column: 1 / -1;">
+                          <label>
+                            <span>API Key</span>
+                            <span style="font-size:11px;color:var(--success);display:inline-flex;align-items:center;gap:4px;"><i data-icon="lock" class="ic-sm" style="width:11px;height:11px;"></i>Windows DPAPI 本地加密落盘</span>
+                          </label>
+                          <input class="f-input mono" type="password" value="sk-demo-encrypted-key-placeholder" onclick="event.stopPropagation()" />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Provider 3: Traditional APIs -->
+                  <div class="setting-card selectable" data-tr-provider="classic">
+                    <div class="setting-info">
+                      <div class="brand-badge-sq" data-brand="deepl"></div>
+                      <div>
+                        <div class="setting-title">传统专业翻译 API（BYOK）</div>
+                        <div class="setting-desc">支持 DeepL · 腾讯翻译君 · 百度翻译 · 有道智云</div>
+                      </div>
+                    </div>
+                    <select class="f-select" onclick="event.stopPropagation()">
+                      <option>DeepL API</option>
+                      <option>腾讯翻译君</option>
+                      <option>百度翻译开放平台</option>
+                      <option>有道智云</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <!-- PANE 5: ABOUT & PRIVACY -->
+              <div class="settings-pane" id="pane-about">
+                <h2 class="pane-title" data-i18n="navAbout">关于与隐私</h2>
+                <div class="setting-card" style="flex-direction:column;align-items:stretch;gap:14px;padding:18px 20px;">
+                  <div style="display:flex;align-items:center;gap:14px;">
+                    <div class="brand-mark" style="width:46px;height:46px;border-radius:11px;">
+                      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 17v5"/>
+                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+                      </svg>
+                    </div>
+                    <div>
+                      <div style="font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px;">
+                        PinTrans
+                        <span class="status-pill blue mono">v1.0.0-design</span>
+                        <span class="status-pill green">MIT License</span>
+                      </div>
+                      <div style="font-size:12.5px;color:var(--fg-secondary);margin-top:3px;">
+                        Windows 10/11 极简截图贴图 × 微信式原位 OCR 与原位覆盖翻译工具
+                      </div>
+                    </div>
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <span class="preset-chip" style="cursor:default;">Tauri v2</span>
+                    <span class="preset-chip" style="cursor:default;">Rust + windows-rs</span>
+                    <span class="preset-chip" style="cursor:default;">ONNX Runtime (ort)</span>
+                    <span class="preset-chip" style="cursor:default;">React + Tailwind</span>
+                    <span class="preset-chip" style="cursor:default;">Fluent 2 Tokens</span>
+                  </div>
+                </div>
+
+                <div class="setting-group">
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="shieldCheck"></i></div>
+                      <div>
+                        <div class="setting-title">隐私与数据安全承诺</div>
+                        <div class="setting-desc">无遥测上报 · 不保存截图/翻译历史记录 · API Key 经 Windows DPAPI 加密</div>
+                      </div>
+                    </div>
+                    <span class="status-pill green">隐私优先</span>
+                  </div>
+                  <div class="setting-card">
+                    <div class="setting-info">
+                      <div class="icon-box"><i data-icon="code"></i></div>
+                      <div>
+                        <div class="setting-title">开源致谢</div>
+                        <div class="setting-desc">解耦引擎架构借鉴 STranslate；内置离线 OCR 基于 PaddleOCR 开源模型</div>
+                      </div>
+                    </div>
+                    <button class="f-btn" onclick="showToast('https://github.com/your-org/PinTrans')"><span>GitHub</span><i data-icon="externalLink" class="ic-sm"></i></button>
+                  </div>
+                </div>
+              </div>
+
+            </main>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =======================================================
+         GRAPHICAL-STYLE THEME & TOKEN INSPECTOR DRAWER
+         ======================================================= -->
+    <aside class="spec-drawer" id="spec-drawer">
+      <div class="spec-inner">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <strong style="font-size:13.5px;">Theme System · v2</strong>
+          <button class="ctrl-btn" style="height:24px;padding:0 7px;" onclick="toggleSpec()"><i data-icon="x" class="ic-sm"></i></button>
+        </div>
+
+        <div class="spec-block">
+          <div class="spec-heading">Neutral Surface Scale</div>
+          <div class="neutral-ramp">
+            <div class="ramp-cell" style="background:var(--bg-canvas);" title="Canvas"></div>
+            <div class="ramp-cell" style="background:var(--bg-sidebar);" title="Sidebar"></div>
+            <div class="ramp-cell" style="background:var(--bg-mica);" title="Mica"></div>
+            <div class="ramp-cell" style="background:var(--bg-card);" title="Card"></div>
+            <div class="ramp-cell" style="background:var(--bg-elevated);" title="Elevated"></div>
+          </div>
+          <div class="swatch-row"><span>Accent Token</span><span class="mono" id="tok-accent">#4CC2FF</span></div>
+          <div class="swatch-row"><span>Border Hairline</span><span class="mono" id="tok-border">6.5% / 11.5%</span></div>
+        </div>
+
+        <div class="spec-block">
+          <div class="spec-heading">Icon &amp; Brand System</div>
+          <div class="swatch-row"><span>UI Icon Style</span><strong>1.75px Rounded Outline</strong></div>
+          <div class="swatch-row"><span>Emoji Policy</span><strong>0%（纯矢量收口）</strong></div>
+          <div class="swatch-row"><span>AI Brand Box</span><span class="mono">32×32 / 15×15</span></div>
+        </div>
+
+        <div class="spec-block">
+          <div class="spec-heading">Restrained Motion</div>
+          <div class="swatch-row"><span>Signature Sweep</span><span class="mono">340ms Fluent Ease</span></div>
+          <div class="swatch-row"><span>Flyout Scale</span><span class="mono">0.96 → 1 (130ms)</span></div>
+          <div class="swatch-row" style="margin-top:4px;">
+            <span>减弱动态效果模拟</span>
+            <button class="fluent-toggle" id="toggle-reduced-motion" onclick="toggleReducedMotion(this)"></button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <div class="toast" id="toast"><i data-icon="check" class="ic-sm" style="color:#6CCB5F;"></i><span id="toast-msg"></span></div>
+</div>
+
+<script>
+  /* =========================================================
+     1. Unified 1.75px Rounded-Outline Icon Registry (Amicons Style)
+     ========================================================= */
+  const ICONS = {
+    crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+    moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+    scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/>',
+    pen: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    textSelect: '<path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h6M8 17h4"/>',
+    languages: '<path d="M5 8l6 6M4 14l6-6 2-3M2 5h12M7 2h1"/><path d="M22 22l-5-10-5 10M14 18h6"/>',
+    sparkles: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v3M20.5 4.5h-3"/>',
+    appWindow: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20"/>',
+    compare: '<path d="M7 16V4m0 0L3 8m4-4 4 4M17 8v12m0 0 4-4m-4 4-4-4"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    square: '<rect x="4" y="4" width="16" height="16" rx="2"/>',
+    arrowUpRight: '<path d="M7 17L17 7M7 7h10v10"/>',
+    grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+    type: '<path d="M4 7V4h16v3M9 20h6M12 4v16"/>',
+    undo: '<path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+    x: '<path d="M18 6L6 18M6 6l12 12"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    menu: '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>',
+    code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+    chevronRight: '<polyline points="9 18 15 12 9 6"/>',
+    rotateCcw: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+    power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
+    minus: '<line x1="5" y1="12" x2="19" y2="12"/>',
+    layoutGrid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+    keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/>',
+    info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    contrast: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
+    zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    shieldCheck: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+    refreshCw: '<path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    externalLink: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>'
+  };
+
+  /* 2. Uniform-Container Vector Brand Marks (LobeHub Icons Style) */
+  const BRANDS = {
+    paddle: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="8" height="8" rx="2" fill="#2932E1"/><rect x="13" y="3" width="8" height="8" rx="2" fill="#4CC2FF"/><rect x="3" y="13" width="8" height="8" rx="2" fill="#4CC2FF" opacity="0.75"/><rect x="13" y="13" width="8" height="8" rx="2" fill="#2932E1" opacity="0.85"/></svg>',
+    wechat: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"><ellipse cx="9.5" cy="10" rx="6.5" ry="5.5" fill="#07C160"/><ellipse cx="15.5" cy="14.5" rx="5.5" ry="4.5" fill="#2DD47B" stroke="var(--bg-card)" stroke-width="1.4"/></svg>',
+    edge: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" fill="#0078D4" opacity="0.2"/><path d="M5 13c0-4.4 3.6-8 8-8 3.6 0 6.5 2.4 7 5.5-1.4-1.3-3.5-1.8-5.5-1.2-2.6.8-4.2 3.3-3.5 6 .5 1.8 1.9 3.1 3.7 3.5-1.1.5-2.3.7-3.6.7-3.4 0-6.1-2.8-6.1-6.5z" fill="#38BDF8"/></svg>',
+    deepseek: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 13.5C4 8.8 7.8 5 12.5 5c4.2 0 7.5 3.1 7.5 7.2 0 3.7-2.8 6.8-6.8 6.8-2.3 0-4.3-.9-5.6-2.4-.5.6-1.5 1-2.6 1 .7-1.1 1-2.2-1-4.1z" fill="#4D6BFE"/><circle cx="14.5" cy="10.5" r="1.4" fill="white"/></svg>',
+    openai: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10A37F" stroke-width="1.9"><polygon points="12 2.5 20 7.2 20 16.8 12 21.5 4 16.8 4 7.2"/><circle cx="12" cy="12" r="3"/></svg>',
+    gemini: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 2C12.8 7.8 16.2 11.2 22 12c-5.8.8-9.2 4.2-10 10-.8-5.8-4.2-9.2-10-10 5.8-.8 9.2-4.2 10-10z" fill="#60A5FA"/></svg>',
+    qwen: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#7C3AED" stroke-width="2"><polygon points="12 3 20 8 20 16 12 21 4 16 4 8"/><path d="M12 12l5 5"/></svg>',
+    ollama: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 9V5a1.5 1.5 0 0 1 3 0v3M13 8V5a1.5 1.5 0 0 1 3 0v4"/><rect x="6" y="9" width="12" height="11" rx="5"/><circle cx="10" cy="14" r="1" fill="currentColor"/><circle cx="14" cy="14" r="1" fill="currentColor"/></svg>',
+    deepl: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M12 3L4 8v8l8 5 8-5V8l-8-5z" fill="#0F2B46" stroke="#38BDF8" stroke-width="1.5"/><path d="M9 10l6 4-6 2" stroke="#60CDFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+  };
+
+  function hydrateIcons() {
+    document.querySelectorAll('[data-icon]').forEach(el => {
+      const name = el.getAttribute('data-icon');
+      const cls = ['ic', ...Array.from(el.classList)].join(' ');
+      const style = el.getAttribute('style') || '';
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.75');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('class', cls);
+      if (style) svg.setAttribute('style', style);
+      svg.innerHTML = ICONS[name] || '';
+      el.replaceWith(svg);
+    });
+    document.querySelectorAll('[data-brand]').forEach(el => {
+      el.innerHTML = BRANDS[el.getAttribute('data-brand')] || '';
+    });
+  }
+
+  /* =========================================================
+     i18n Dictionary
+     ========================================================= */
+  const I18N = {
+    zh: {
+      designBadge: "Phase 1 · v2 精修稿",
+      tabCapture: "截图浮层", tabPin: "极简贴图窗", tabSettings: "设置中心",
+      themeDark: "深色", themeLight: "浅色", themeSystem: "跟随系统", specBtn: "主题规范",
+      capStateDetect: "1. 智能探测 + 放大镜", capStateAnnotate: "2. 矢量标注",
+      capStateOcr: "3. 原位 OCR 选字", capStateTranslate: "4. 原位覆盖翻译",
+      replayScan: "重播扫光揭幕", compareOrig: "按住对比原图", backToTrans: "返回译图",
+      copySelected: "复制选中", copyAll: "复制全部", vectorHint: "独立矢量图层，不破坏原图 OCR",
+      btnTranslate: "翻译", btnPin: "贴图", btnCopy: "复制",
+      pinShowHover: "悬停微胶囊", pinShowMenu: "Fluent 右键菜单", pinToggleOcr: "贴图内二次 OCR",
+      zoom: "缩放", opacity: "透明度",
+      pinHint: "支持拖拽贴图窗、滚轮缩放、Ctrl+滚轮调透明度、右键呼出菜单；点击右下角可预览系统托盘菜单",
+      trayLabel: "PinTrans 托盘", trayCapture: "区域截图", trayTrans: "截图并翻译",
+      trayOcr: "截图并 OCR", traySettings: "设置中心...", trayQuit: "退出 PinTrans",
+      menuSwitchOrig: "切换原图 / 译图", menuOcr: "OCR 识别选字", menuRetranslate: "切换译文语种",
+      menuCopyImg: "复制图片", menuSaveAs: "另存为...", menuReset: "重置缩放与透明度", menuClose: "关闭贴图",
+      settingsWinTitle: "PinTrans 设置", navGeneral: "常规与外观", navShortcuts: "快捷键",
+      navOcr: "OCR 引擎与模型", navTranslate: "翻译服务", navAbout: "关于与隐私",
+      navFooterNote: "零历史记录 · MIT 开源",
+      generalSub: "配置系统集成行为、界面主题与显示语言", secAppearance: "主题与语言",
+      themeModeTitle: "应用主题", themeModeDesc: "Windows 11 Fluent 极简风，支持跟随系统深浅色",
+      uiLangTitle: "界面语言", uiLangDesc: "切换设置中心、工具栏与右键菜单语言",
+      secSystem: "启动与截图体验", autoStartTitle: "开机自动启动",
+      autoStartDesc: "登录 Windows 后静默常驻系统托盘，预热截图浮层",
+      winDetectTitle: "智能窗口探测", winDetectDesc: "截图时自动识别并高亮鼠标悬停的窗口边界（兼容混合 DPI）",
+      magTitle: "像素放大镜与取色器", magDesc: "选区精调时实时显示像素网格、物理坐标与 HEX/RGB 色值",
+      privacyBanner: "<strong>隐私优先：</strong>PinTrans 不建立本地历史数据库，所有截图与译图仅留存于当前剪贴板或屏幕活动贴图中，关闭即释放。",
+      shortcutsSub: "点击键帽录制自定义全局快捷键，支持一键直达 OCR 或原位翻译", resetDefaults: "恢复默认",
+      hkCapture: "区域截图（主快捷键）", hkCaptureDesc: "瞬间冻结全屏，呼出选区、标注、OCR 与原位翻译工具栏",
+      hkTranslate: "一键截图即翻译", hkTranslateDesc: "框选松手后自动触发原位覆盖翻译，停留浮层以便一键贴图或对比",
+      hkOcr: "一键截图即 OCR", hkOcrDesc: "框选松手后直接进入原图划选文字高亮态",
+      hkPinSwitch: "贴图「原图 ⇄ 译图」切换", hkPinSwitchDesc: "焦点在译图贴图窗上时快速对比原文与译文",
+      hkPinClose: "关闭当前贴图", hkPinCloseDesc: "同时支持鼠标左键双击贴图窗快速关闭",
+      ocrSub: "解耦式 OcrProvider 架构：内置离线中英模型开箱即用，按需扩展多语种与本机增强",
+      secOcrEngine: "主力识别引擎", badgeRecommended: "推荐 · 开箱即用",
+      paddleDesc: "基于 Rust ONNX Runtime 本地推理，随安装包内置中英文模型，完全离线无隐私风险",
+      wechatOcrTitle: "本机 WeChatOCR（可选增强）",
+      wechatOcrDesc: "仅调用用户本机已安装的微信组件，绝不打包闭源 DLL；异常时自动无感降级回 PaddleOCR",
+      btnRedetect: "重新探测", secModels: "多语种扩展模型（按需下载）",
+      transSub: "支持免 Key 默认通道、OpenAI 兼容大模型（含本地 Ollama）与主流传统 API",
+      autoLangTitle: "自动语种互译策略", autoLangDesc: "非中文自动译为简体中文；中文内容自动译为英文（浮层可随时临时切换）",
+      secTransProviders: "翻译通道（点击展开配置）",
+      freeChanTitle: "内置免费通道（Edge / Google 轻量）", freeChanDesc: "支持整图段落批量并发请求与主备线路自动故障切换",
+      toastUndo: "已撤销上一步矢量标注", toastSaved: "已打开系统保存对话框 (PNG)",
+      toastClosed: "已退出截图浮层（释放瞬时缓存）", toastCopiedImg: "已将图像复制到系统剪贴板",
+      toastCopiedSel: "已复制选中的 OCR 文本到剪贴板", toastCopiedAll: "已复制全部 6 处识别文本到剪贴板",
+      toastPinned: "已将当前画面贴图到桌面，切换至 /pin 预览", toastPinClosed: "贴图窗口已销毁并释放 WebView 内存",
+      toastPinOcr: "已在贴图上激活原位 OCR 选字", toastRetranslate: "可在原贴图上切换目标语种重新覆盖翻译",
+      toastResetKeys: "已恢复默认快捷键配置", toastConnOk: "连通性测试成功 (DeepSeek-V3 · 310ms)",
+      toastQuit: "PinTrans 已安全退出"
+    },
+    en: {
+      designBadge: "Phase 1 · v2 Refined",
+      tabCapture: "Capture Overlay", tabPin: "Pin Window", tabSettings: "Settings",
+      themeDark: "Dark", themeLight: "Light", themeSystem: "System", specBtn: "Tokens",
+      capStateDetect: "1. Detect + Loupe", capStateAnnotate: "2. Vector Annotate",
+      capStateOcr: "3. In-Place OCR", capStateTranslate: "4. In-Place Translate",
+      replayScan: "Replay Reveal", compareOrig: "Hold to Compare", backToTrans: "Show Translated",
+      copySelected: "Copy Selected", copyAll: "Copy All", vectorHint: "Vector layer never mutates OCR pixels",
+      btnTranslate: "Translate", btnPin: "Pin", btnCopy: "Copy",
+      pinShowHover: "Hover Controls", pinShowMenu: "Fluent Context Menu", pinToggleOcr: "In-Pin OCR",
+      zoom: "Zoom", opacity: "Opacity",
+      pinHint: "Drag pin, scroll to zoom, Ctrl+scroll for opacity, right-click for menu, or inspect tray on bottom right.",
+      trayLabel: "PinTrans Tray", trayCapture: "Capture Region", trayTrans: "Capture & Translate",
+      trayOcr: "Capture & OCR", traySettings: "Settings...", trayQuit: "Quit PinTrans",
+      menuSwitchOrig: "Toggle Original / Translated", menuOcr: "OCR Select Text", menuRetranslate: "Switch Language",
+      menuCopyImg: "Copy Image", menuSaveAs: "Save As...", menuReset: "Reset Zoom & Opacity", menuClose: "Close Pin",
+      settingsWinTitle: "PinTrans Settings", navGeneral: "General & Appearance", navShortcuts: "Shortcuts",
+      navOcr: "OCR Engine & Models", navTranslate: "Translation", navAbout: "About & Privacy",
+      navFooterNote: "No History · MIT OSS",
+      generalSub: "Configure startup integration, Fluent theme, and display language", secAppearance: "Appearance & Language",
+      themeModeTitle: "App Theme", themeModeDesc: "Windows 11 Fluent minimalism with system light/dark sync",
+      uiLangTitle: "Display Language", uiLangDesc: "Switch UI language across Settings, floating toolbars, and menus",
+      secSystem: "Startup & Capture", autoStartTitle: "Launch at Windows Startup",
+      autoStartDesc: "Stay quietly in tray with a pre-warmed capture overlay",
+      winDetectTitle: "Smart Window Detection", winDetectDesc: "Auto-highlight hovered windows across mixed-DPI displays",
+      magTitle: "Pixel Magnifier & Picker", magDesc: "Show magnified pixel grid, coordinates, and HEX/RGB swatch",
+      privacyBanner: "<strong>Privacy First:</strong> PinTrans never keeps local screenshot or translation history. Closing a pin releases it immediately.",
+      shortcutsSub: "Click any keycap to record a global hotkey, including one-shot OCR or Translate", resetDefaults: "Reset Defaults",
+      hkCapture: "Capture Region (Primary)", hkCaptureDesc: "Freeze screen instantly with selection, annotation, OCR, and translate",
+      hkTranslate: "One-Shot Capture & Translate", hkTranslateDesc: "Translate immediately on release and keep overlay ready to pin",
+      hkOcr: "One-Shot Capture & OCR", hkOcrDesc: "Enter in-place selectable text overlay right after dragging",
+      hkPinSwitch: "Toggle Original ⇄ Translated in Pin", hkPinSwitchDesc: "Quickly compare source and translated views on focused pins",
+      hkPinClose: "Close Active Pin", hkPinCloseDesc: "Double-clicking a pin window also closes and frees it",
+      ocrSub: "Decoupled OcrProvider architecture: offline CN/EN built-in, extensions on demand",
+      secOcrEngine: "Primary OCR Engine", badgeRecommended: "Recommended · Built-in",
+      paddleDesc: "Local Rust ONNX Runtime inference with bundled ch_PP-OCRv4 mobile models",
+      wechatOcrTitle: "Local WeChatOCR (Optional Boost)",
+      wechatOcrDesc: "Uses locally installed WeChat runtime only; auto-falls back to PaddleOCR on failure",
+      btnRedetect: "Re-detect", secModels: "Additional Language Models",
+      transSub: "Built-in free channel, OpenAI-compatible LLMs (incl. local Ollama), and classic APIs",
+      autoLangTitle: "Automatic Language Direction", autoLangDesc: "Non-Chinese → Simplified Chinese; Chinese → English",
+      secTransProviders: "Translation Providers",
+      freeChanTitle: "Built-in Free Channel (Edge / Google Lite)", freeChanDesc: "Batched paragraph requests with automatic primary/fallback failover",
+      toastUndo: "Undid last vector annotation", toastSaved: "Opened system Save dialog (PNG)",
+      toastClosed: "Capture overlay dismissed", toastCopiedImg: "Image copied to clipboard",
+      toastCopiedSel: "Selected OCR text copied", toastCopiedAll: "All 6 detected text blocks copied",
+      toastPinned: "Pinned to desktop — switching to /pin", toastPinClosed: "Pin destroyed & WebView released",
+      toastPinOcr: "Activated in-pin OCR selection", toastRetranslate: "Switch target language right inside pin",
+      toastResetKeys: "Shortcuts restored to defaults", toastConnOk: "Connection verified (DeepSeek-V3 · 310ms)",
+      toastQuit: "PinTrans exited cleanly"
+    }
+  };
+
+  let currentLang = 'zh';
+  let currentTheme = 'dark';
+  let captureState = 'translate';
+  let showingOriginalInCapture = false;
+  let pinShowingTranslated = true;
+  let pinOcrActive = false;
+  let wechatFound = true;
+  let toastTimer = null;
+
+  function t(key) { return (I18N[currentLang] && I18N[currentLang][key]) || key; }
+
+  function renderThemeIcon() {
+    const slot = document.getElementById('theme-icon-slot');
+    const name = currentTheme === 'dark' ? 'moon' : 'sun';
+    slot.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="ic ic-sm">${ICONS[name]}</svg>`;
+  }
+
+  /* Sliding Pill Helper (Rare UI / WinUI 3) */
+  function positionSlideThumb(groupEl, thumbEl) {
+    const active = groupEl.querySelector('.active');
+    if (!active || !thumbEl) return;
+    thumbEl.style.width = active.offsetWidth + 'px';
+    thumbEl.style.transform = `translateX(${active.offsetLeft - 3}px)`;
+  }
+
+  function applyI18n() {
+    document.querySelectorAll('[data-i18n]').forEach(el => {
+      const k = el.getAttribute('data-i18n');
+      if (I18N[currentLang][k] !== undefined) {
+        if (k === 'privacyBanner') el.innerHTML = I18N[currentLang][k];
+        else el.textContent = I18N[currentLang][k];
+      }
+    });
+    document.getElementById('theme-label').textContent = currentTheme === 'dark' ? t('themeDark') : t('themeLight');
+    document.getElementById('settings-lang-select').value = currentLang;
+    updateCaptureModeLabel();
+    updateOcrCount();
+    requestAnimationFrame(() => {
+      positionSlideThumb(document.getElementById('view-tab-group'), document.getElementById('view-tab-thumb'));
+      positionSlideThumb(document.getElementById('settings-theme-seg'), document.getElementById('theme-seg-thumb'));
+    });
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    document.getElementById('toast-msg').textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function triggerScanReveal(layerEl, beamEl) {
+    layerEl.classList.remove('visible');
+    beamEl.classList.remove('sweeping');
+    void layerEl.offsetWidth;
+    layerEl.classList.add('visible');
+    if (document.getElementById('app').getAttribute('data-reduced-motion') !== 'true') {
+      beamEl.classList.add('sweeping');
+    }
+  }
+
+  /* Theme & View Switching */
+  function setTheme(theme) {
+    const resolved = theme === 'system' ? 'dark' : theme;
+    currentTheme = resolved;
+    document.getElementById('app').setAttribute('data-theme', resolved);
+    renderThemeIcon();
+    document.getElementById('theme-label').textContent = resolved === 'dark' ? t('themeDark') : t('themeLight');
+    document.getElementById('tok-accent').textContent = resolved === 'dark' ? '#4CC2FF' : '#0067C0';
+    document.getElementById('tok-border').textContent = resolved === 'dark' ? '6.5% / 11.5%' : '7% / 12.5%';
+    document.querySelectorAll('#settings-theme-seg .view-tab').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-set-theme') === theme);
+    });
+    requestAnimationFrame(() => positionSlideThumb(document.getElementById('settings-theme-seg'), document.getElementById('theme-seg-thumb')));
+  }
+
+  function switchView(view) {
+    document.querySelectorAll('#view-tab-group .view-tab').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+    document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + view));
+    positionSlideThumb(document.getElementById('view-tab-group'), document.getElementById('view-tab-thumb'));
+    if (view === 'settings') {
+      requestAnimationFrame(() => positionSlideThumb(document.getElementById('settings-theme-seg'), document.getElementById('theme-seg-thumb')));
+    }
+  }
+
+  function toggleSpec() {
+    const drawer = document.getElementById('spec-drawer');
+    const btn = document.getElementById('btn-spec');
+    drawer.classList.toggle('open');
+    btn.classList.toggle('active', drawer.classList.contains('open'));
+  }
+
+  function toggleReducedMotion(btn) {
+    const on = btn.classList.toggle('on');
+    document.getElementById('app').setAttribute('data-reduced-motion', on ? 'true' : 'false');
+    showToast(on ? '已开启减弱动态效果 (prefers-reduced-motion)' : '已恢复标准 Fluent 微动效');
+  }
+
+  document.querySelectorAll('#view-tab-group .view-tab').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+  document.getElementById('btn-theme').addEventListener('click', () => setTheme(currentTheme === 'dark' ? 'light' : 'dark'));
+  document.getElementById('btn-lang').addEventListener('click', () => { currentLang = currentLang === 'zh' ? 'en' : 'zh'; applyI18n(); });
+  document.getElementById('btn-spec').addEventListener('click', toggleSpec);
+  window.addEventListener('resize', () => {
+    positionSlideThumb(document.getElementById('view-tab-group'), document.getElementById('view-tab-thumb'));
+    positionSlideThumb(document.getElementById('settings-theme-seg'), document.getElementById('theme-seg-thumb'));
+  });
+
+  /* =========================================================
+     VIEW 1: /capture Logic
+     ========================================================= */
+  function updateCaptureModeLabel() {
+    const tag = document.getElementById('sel-mode-tag');
+    const labels = currentLang === 'zh'
+      ? { detect: '智能探测 + 放大镜', annotate: '矢量标注层', ocr: '原位 OCR 选字', translate: showingOriginalInCapture ? '原图对比中' : '原位翻译预览' }
+      : { detect: 'Window Detect + Loupe', annotate: 'Vector Annotation', ocr: 'In-Place OCR Select', translate: showingOriginalInCapture ? 'Comparing Original' : 'In-Place Translated' };
+    tag.textContent = labels[captureState];
+  }
+
+  function setCaptureState(state) {
+    captureState = state;
+    showingOriginalInCapture = false;
+    document.querySelectorAll('[data-capstate]').forEach(b => b.classList.toggle('active', b.dataset.capstate === state));
+
+    document.getElementById('selection-box').classList.toggle('detect-mode', state === 'detect');
+    document.getElementById('detect-outline').classList.toggle('visible', state === 'detect');
+    document.getElementById('magnifier-loupe').classList.toggle('visible', state === 'detect');
+    document.getElementById('annotation-layer').classList.toggle('visible', state === 'annotate');
+    document.getElementById('annotate-subbar').classList.toggle('visible', state === 'annotate');
+    document.getElementById('ocr-layer').classList.toggle('visible', state === 'ocr');
+    document.getElementById('ocr-top-bar').classList.toggle('visible', state === 'ocr');
+    document.getElementById('translate-top-bar').classList.toggle('visible', state === 'translate');
+
+    const transLayer = document.getElementById('inplace-translate-layer');
+    if (state === 'translate') triggerScanReveal(transLayer, document.getElementById('cap-scan-beam'));
+    else transLayer.classList.remove('visible');
+
+    document.getElementById('tb-ocr').classList.toggle('active', state === 'ocr');
+    document.getElementById('tb-translate').classList.toggle('active', state === 'translate');
+    document.querySelectorAll('.anno-tool').forEach((b, idx) => b.classList.toggle('active', state === 'annotate' && idx === 0));
+    document.getElementById('compare-label').textContent = t('compareOrig');
+    document.getElementById('btn-compare-orig').classList.remove('active');
+    updateCaptureModeLabel();
+  }
+
+  document.querySelectorAll('[data-capstate]').forEach(b => b.addEventListener('click', () => setCaptureState(b.dataset.capstate)));
+  document.getElementById('btn-replay-scan').addEventListener('click', () => setCaptureState('translate'));
+  document.getElementById('tb-ocr').addEventListener('click', () => setCaptureState('ocr'));
+  document.getElementById('tb-translate').addEventListener('click', () => setCaptureState('translate'));
+  document.querySelectorAll('.anno-tool').forEach(btn => {
+    btn.addEventListener('click', () => {
+      setCaptureState('annotate');
+      document.querySelectorAll('.anno-tool').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+  document.getElementById('tb-pin').addEventListener('click', () => {
+    showToast(t('toastPinned'));
+    setTimeout(() => switchView('pin'), 360);
+  });
+
+  // Ergonomic Hold-to-Compare OR Click toggle
+  const compareBtn = document.getElementById('btn-compare-orig');
+  compareBtn.addEventListener('click', () => {
+    showingOriginalInCapture = !showingOriginalInCapture;
+    const layer = document.getElementById('inplace-translate-layer');
+    if (showingOriginalInCapture) layer.classList.remove('visible');
+    else triggerScanReveal(layer, document.getElementById('cap-scan-beam'));
+    compareBtn.classList.toggle('active', showingOriginalInCapture);
+    document.getElementById('compare-label').textContent = showingOriginalInCapture ? t('backToTrans') : t('compareOrig');
+    updateCaptureModeLabel();
+  });
+
+  const TR_SAMPLES = {
+    'en-zh': {
+      kicker: '架构指南 · v2.0', title: '零延迟屏幕捕获与原位覆盖翻译',
+      sub: '预热 WebView 浮层可跨混合 DPI 显示器精确捕获物理像素，并在原文对应位置直接重绘清晰译文。',
+      f1t: '离线 PaddleOCR 识别引擎', f1d: '内置 ONNX Runtime 本地运行 ch_PP-OCRv4 模型，无需上传云端即可实现极速段落聚类识别。',
+      f2t: '解耦式翻译引擎管线', f2d: '可在内置免 Key 免费通道、OpenAI 兼容大模型、本地 Ollama 及 DeepL 等传统接口间自由切换。',
+      comment: '// 写入磁盘前通过 Windows DPAPI 自动加密保护',
+      note: '<strong>隐私优先：</strong>PinTrans 绝不在本地保存截图或翻译历史记录，关闭贴图即彻底销毁并释放对应 WebView。'
+    },
+    'en-ja': {
+      kicker: 'アーキテクチャガイド · v2.0', title: 'ゼロ遅延キャプチャとインプレース翻訳',
+      sub: '事前起動された WebView が混合 DPI モニターから物理ピクセルを取得し、原文上に直接訳文を描画します。',
+      f1t: 'オフライン PaddleOCR エンジン', f1d: '内蔵 ONNX Runtime が ch_PP-OCRv4 をローカル実行。クラウド送信なしで段落を高速認識します。',
+      f2t: '分離型翻訳プロバイダー', f2d: '無料チャンネル、OpenAI 互換 LLM、ローカル Ollama、DeepL API を自由に切り替え可能です。',
+      comment: '// ディスク保存前に Windows DPAPI で自動暗号化',
+      note: '<strong>プライバシー最優先：</strong>PinTrans は履歴を一切保存せず、ピンを閉じると即座にメモリを解放します。'
+    },
+    'zh-en': {
+      kicker: 'ARCHITECTURE GUIDE · v2.0', title: 'Zero-Latency Capture & In-Place Translation',
+      sub: 'Pre-warmed WebView captures physical DPI pixels and redraws translated text directly over source regions.',
+      f1t: 'Offline PaddleOCR Engine', f1d: 'Bundled ONNX Runtime runs ch_PP-OCRv4 locally with zero upload and smart paragraph clustering.',
+      f2t: 'Decoupled Translation Pipeline', f2d: 'Switch effortlessly between built-in free channels, OpenAI-compatible LLMs, Ollama, or DeepL.',
+      comment: '// Encrypted via Windows DPAPI before disk persistence',
+      note: '<strong>Privacy First:</strong> PinTrans never keeps local history; closing a pin destroys its WebView immediately.'
+    }
+  };
+  document.getElementById('cap-lang-pair').addEventListener('change', (e) => {
+    const pack = TR_SAMPLES[e.target.value];
+    if (!pack) return;
+    document.querySelectorAll('#inplace-translate-layer [data-tr]').forEach(el => {
+      const k = el.getAttribute('data-tr');
+      if (k === 'note') el.innerHTML = pack[k]; else el.textContent = pack[k];
+    });
+    showingOriginalInCapture = false;
+    compareBtn.classList.remove('active');
+    document.getElementById('compare-label').textContent = t('compareOrig');
+    triggerScanReveal(document.getElementById('inplace-translate-layer'), document.getElementById('cap-scan-beam'));
+    updateCaptureModeLabel();
+  });
+
+  document.querySelectorAll('.color-dot').forEach(dot => {
+    dot.addEventListener('click', () => {
+      document.querySelectorAll('.color-dot').forEach(d => d.classList.remove('active'));
+      dot.classList.add('active');
+      const c = dot.dataset.color;
+      document.getElementById('anno-rect').setAttribute('stroke', c);
+      document.getElementById('anno-arrow').setAttribute('stroke', c);
+      document.getElementById('anno-arrow-head').setAttribute('fill', c);
+      document.querySelector('#anno-text rect').setAttribute('fill', c === '#FFFFFF' ? '#1E293B' : c);
+    });
+  });
+  document.querySelectorAll('.stroke-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.stroke-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const w = btn.dataset.stroke;
+      document.getElementById('anno-rect').setAttribute('stroke-width', w);
+      document.getElementById('anno-arrow').setAttribute('stroke-width', Number(w) + 0.3);
+    });
+  });
+
+  function updateOcrCount() {
+    const sel = document.querySelectorAll('#ocr-layer .ocr-box.selected').length;
+    const total = document.querySelectorAll('#ocr-layer .ocr-box').length;
+    document.getElementById('ocr-count-label').textContent = currentLang === 'zh'
+      ? `已选中 ${sel} / ${total} 处文本` : `${sel} / ${total} blocks selected`;
+  }
+  document.querySelectorAll('#ocr-layer .ocr-box').forEach(box => {
+    box.addEventListener('click', () => { box.classList.toggle('selected'); updateOcrCount(); });
+  });
+  document.getElementById('btn-ocr-copy-sel').addEventListener('click', () => showToast(t('toastCopiedSel')));
+  document.getElementById('btn-ocr-copy-all').addEventListener('click', () => showToast(t('toastCopiedAll')));
+
+  /* =========================================================
+     VIEW 2: /pin Logic
+     ========================================================= */
+  const mainPin = document.getElementById('main-pin');
+  const pinHud = document.getElementById('pin-hud');
+  const pinHudText = document.getElementById('pin-hud-text');
+  let hudTimer = null;
+
+  function flashHud(text) {
+    pinHudText.textContent = text;
+    pinHud.classList.add('visible');
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => pinHud.classList.remove('visible'), 1200);
+  }
+  function applyPinZoom(val) {
+    mainPin.style.transform = `scale(${val / 100})`;
+    document.getElementById('pin-zoom-slider').value = val;
+    document.getElementById('pin-zoom-readout').textContent = val + '%';
+    flashHud(`Zoom ${val}%`);
+  }
+  function applyPinOpacity(val) {
+    mainPin.querySelector('.pin-frame').style.opacity = val / 100;
+    document.getElementById('pin-opacity-slider').value = val;
+    document.getElementById('pin-opacity-readout').textContent = val + '%';
+    flashHud(`Opacity ${val}%`);
+  }
+  document.getElementById('pin-zoom-slider').addEventListener('input', (e) => applyPinZoom(e.target.value));
+  document.getElementById('pin-opacity-slider').addEventListener('input', (e) => applyPinOpacity(e.target.value));
+
+  mainPin.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.ctrlKey || e.shiftKey) {
+      let op = Math.max(35, Math.min(100, Number(document.getElementById('pin-opacity-slider').value) + (e.deltaY < 0 ? 5 : -5)));
+      applyPinOpacity(op);
+    } else {
+      let z = Math.max(70, Math.min(125, Number(document.getElementById('pin-zoom-slider').value) + (e.deltaY < 0 ? 5 : -5)));
+      applyPinZoom(z);
+    }
+  }, { passive: false });
+
+  let dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+  mainPin.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('button') || e.target.closest('.fluent-menu') || e.target.closest('.ocr-box')) return;
+    dragging = true; startX = e.clientX; startY = e.clientY;
+    origLeft = mainPin.offsetLeft; origTop = mainPin.offsetTop;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    mainPin.style.left = (origLeft + e.clientX - startX) + 'px';
+    mainPin.style.top = (origTop + e.clientY - startY) + 'px';
+  });
+  window.addEventListener('mouseup', () => dragging = false);
+
+  function togglePinTranslation() {
+    pinShowingTranslated = !pinShowingTranslated;
+    const layer = document.getElementById('pin-trans-layer');
+    if (pinShowingTranslated) triggerScanReveal(layer, document.getElementById('pin-scan-beam'));
+    else layer.classList.remove('visible');
+    document.getElementById('pin-toggle-trans').classList.toggle('active', pinShowingTranslated);
+    document.getElementById('pin-status-tag').textContent = pinShowingTranslated
+      ? (currentLang === 'zh' ? '译图 · 简体中文' : 'Translated · ZH')
+      : (currentLang === 'zh' ? '原图 · English' : 'Original · EN');
+    flashHud(pinShowingTranslated ? '译图 · Translated' : '原图 · Original');
+  }
+  document.getElementById('pin-toggle-trans').addEventListener('click', togglePinTranslation);
+  document.getElementById('menu-toggle-orig').addEventListener('click', togglePinTranslation);
+
+  function togglePinOcr() {
+    pinOcrActive = !pinOcrActive;
+    document.getElementById('pin-ocr-layer').classList.toggle('visible', pinOcrActive);
+    document.getElementById('pin-quick-ocr').classList.toggle('active', pinOcrActive);
+    document.getElementById('pin-ctrl-ocr').classList.toggle('active', pinOcrActive);
+    if (pinOcrActive) showToast(t('toastPinOcr'));
+  }
+  document.getElementById('pin-quick-ocr').addEventListener('click', togglePinOcr);
+  document.getElementById('pin-ctrl-ocr').addEventListener('click', togglePinOcr);
+  document.getElementById('menu-pin-ocr').addEventListener('click', togglePinOcr);
+  document.querySelectorAll('#pin-ocr-layer .ocr-box').forEach(b => b.addEventListener('click', () => b.classList.toggle('selected')));
+
+  document.getElementById('pin-ctrl-hover').addEventListener('click', (e) => {
+    const on = mainPin.classList.toggle('force-hover');
+    e.currentTarget.classList.toggle('active', on);
+  });
+  const pinMenu = document.getElementById('pin-context-menu');
+  function togglePinMenu(force) {
+    const show = force !== undefined ? force : !pinMenu.classList.contains('visible');
+    pinMenu.classList.toggle('visible', show);
+    document.getElementById('pin-ctrl-menu').classList.toggle('active', show);
+  }
+  document.getElementById('pin-ctrl-menu').addEventListener('click', () => togglePinMenu());
+  mainPin.addEventListener('contextmenu', (e) => { e.preventDefault(); togglePinMenu(true); });
+  document.getElementById('menu-reset-view').addEventListener('click', () => {
+    applyPinZoom(100); applyPinOpacity(100); togglePinMenu(false);
+  });
+
+  const trayMenu = document.getElementById('tray-menu');
+  document.getElementById('btn-tray-toggle').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const show = trayMenu.classList.toggle('visible');
+    e.currentTarget.classList.toggle('active', show);
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#tray-menu') && !e.target.closest('#btn-tray-toggle')) {
+      trayMenu.classList.remove('visible');
+      document.getElementById('btn-tray-toggle').classList.remove('active');
+    }
+  });
+
+  /* =========================================================
+     VIEW 3: /settings Logic
+     ========================================================= */
+  const navIndicator = document.getElementById('nav-rail-indicator');
+  document.querySelectorAll('#settings-nav .nav-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#settings-nav .nav-item').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+      const idx = Number(btn.dataset.idx || 0);
+      navIndicator.style.transform = `translateY(${idx * 40}px)`;
+      document.querySelectorAll('.settings-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + btn.dataset.pane));
+    });
+  });
+
+  document.querySelectorAll('#settings-theme-seg .view-tab').forEach(btn => {
+    btn.addEventListener('click', () => setTheme(btn.getAttribute('data-set-theme')));
+  });
+  document.getElementById('settings-lang-select').addEventListener('change', (e) => {
+    currentLang = e.target.value; applyI18n();
+  });
+
+  document.querySelectorAll('[data-keycap]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const prev = btn.textContent;
+      btn.classList.add('recording');
+      btn.textContent = currentLang === 'zh' ? '请按键...' : 'Press key...';
+      const onKey = (ev) => {
+        ev.preventDefault();
+        const parts = [];
+        if (ev.ctrlKey) parts.push('Ctrl'); if (ev.altKey) parts.push('Alt'); if (ev.shiftKey) parts.push('Shift');
+        const k = ev.key.length === 1 ? ev.key.toUpperCase() : ev.key;
+        if (!['Control','Alt','Shift','Meta'].includes(ev.key)) parts.push(k);
+        btn.textContent = parts.length ? parts.join(' + ') : prev;
+        btn.classList.remove('recording');
+        window.removeEventListener('keydown', onKey);
+      };
+      window.addEventListener('keydown', onKey);
+      setTimeout(() => {
+        if (btn.classList.contains('recording')) {
+          btn.textContent = prev; btn.classList.remove('recording');
+          window.removeEventListener('keydown', onKey);
+        }
+      }, 4000);
+    });
+  });
+
+  document.querySelectorAll('[data-ocr-engine]').forEach(card => {
+    card.addEventListener('click', () => {
+      document.querySelectorAll('[data-ocr-engine]').forEach(c => c.classList.remove('selected'));
+      card.classList.add('selected');
+    });
+  });
+
+  function toggleWechatState() {
+    wechatFound = !wechatFound;
+    const badge = document.getElementById('wechat-detect-badge');
+    const pathBox = document.getElementById('wechat-path-box');
+    if (wechatFound) {
+      badge.className = 'status-pill green';
+      badge.innerHTML = '<i class="dot-live"></i> 已探测微信 4.x';
+      pathBox.textContent = 'C:\\Program Files\\Tencent\\Weixin\\4.0.3\\wxocr.dll + mmmojo_64.dll · 自动降级保护：已开启';
+    } else {
+      badge.className = 'status-pill amber';
+      badge.innerHTML = '<i class="dot-live"></i> 未检测到 · 已自动降级';
+      pathBox.textContent = '未找到本机微信 OCR 组件，已自动无感回退至内置 PaddleOCR (ch_PP-OCRv4)';
+    }
+  }
+
+  function simulateDownload(lang) {
+    const slot = document.getElementById(lang + '-model-action');
+    const desc = document.getElementById(lang + '-model-desc');
+    let pct = 15;
+    slot.innerHTML = `<div class="progress-track"><div class="progress-fill" id="${lang}-bar" style="width:15%"></div></div><span class="mono" style="font-size:11px;min-width:32px;" id="${lang}-pct">15%</span>`;
+    const timer = setInterval(() => {
+      pct += 22;
+      if (pct >= 100) {
+        clearInterval(timer);
+        slot.innerHTML = `<span class="status-pill green">已就绪</span>`;
+        desc.textContent = 'SHA-256 校验通过 · 可随时识别';
+        showToast(currentLang === 'zh' ? '扩展识别模型下载并校验完成' : 'Model downloaded and verified');
+      } else {
+        document.getElementById(lang + '-bar').style.width = pct + '%';
+        document.getElementById(lang + '-pct').textContent = pct + '%';
+      }
+    }, 220);
+  }
+
+  document.querySelectorAll('[data-tr-provider]').forEach(card => {
+    card.addEventListener('click', () => {
+      document.querySelectorAll('[data-tr-provider]').forEach(c => c.classList.remove('selected'));
+      card.classList.add('selected');
+      if (card.classList.contains('vertical')) card.classList.toggle('expanded');
+    });
+  });
+
+  document.querySelectorAll('#llm-presets .preset-chip').forEach(chip => {
+    chip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.querySelectorAll('#llm-presets .preset-chip').forEach(c => c.classList.remove('active'));
+      chip.classList.add('active');
+      document.getElementById('llm-url').value = chip.dataset.url;
+      document.getElementById('llm-model').value = chip.dataset.model;
+      document.getElementById('llm-active-brand').innerHTML = BRANDS[chip.dataset.brandId] || '';
+    });
+  });
+
+  /* Init */
+  hydrateIcons();
+  renderThemeIcon();
+  applyI18n();
+  setCaptureState('translate');
+</script>
+</body>
+</html>

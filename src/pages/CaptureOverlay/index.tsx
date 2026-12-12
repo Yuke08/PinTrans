@@ -1,0 +1,1409 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { save } from "@tauri-apps/plugin-dialog";
+import { Icon } from "@/components/Icons";
+import { AnnotationCanvas, exportSelectionPng } from "@/components/AnnotationCanvas";
+import {
+  exportTranslatedSelectionPng,
+  InPlaceTranslateView,
+} from "@/components/InPlaceTranslateView";
+import { OcrSelectableLayer } from "@/components/OcrSelectableLayer";
+import { useSettingsStore } from "@/stores/settingsStore";
+import { translate } from "@/i18n";
+import {
+  copyImageToClipboard,
+  copyTextToClipboard,
+  createPin,
+  dismissCapture,
+  getCaptureImageBytes,
+  getCaptureSession,
+  isTauri,
+  notifyCaptureReady,
+  runInPlaceTranslate,
+  runOcr,
+  saveImageToFile,
+} from "@/lib/tauri";
+import type {
+  AnnotationTool,
+  CaptureMetadata,
+  DetectedWindow,
+  InPlaceTranslateResult,
+  OcrLine,
+  OcrResult,
+  SelectionRect,
+  VectorAnnotation,
+} from "@/types";
+
+const PALETTE = ["#D92B3A", "#F7630C", "#EAB308", "#0F7B0F", "#0067C0", "#FFFFFF"];
+const STROKES = [2, 3, 5];
+
+type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+type DragState =
+  | { kind: "create"; originX: number; originY: number; pendingWin: DetectedWindow | null }
+  | { kind: "move"; startX: number; startY: number; initial: SelectionRect }
+  | { kind: "resize"; handle: ResizeHandle; startX: number; startY: number; initial: SelectionRect };
+
+const HANDLES: Array<{ id: ResizeHandle; cls: string; cursor: string }> = [
+  { id: "nw", cls: "-top-1 -left-1", cursor: "nwse-resize" },
+  { id: "n", cls: "-top-1 left-1/2 -translate-x-1/2", cursor: "ns-resize" },
+  { id: "ne", cls: "-top-1 -right-1", cursor: "nesw-resize" },
+  { id: "e", cls: "top-1/2 -right-1 -translate-y-1/2", cursor: "ew-resize" },
+  { id: "se", cls: "-bottom-1 -right-1", cursor: "nwse-resize" },
+  { id: "s", cls: "-bottom-1 left-1/2 -translate-x-1/2", cursor: "ns-resize" },
+  { id: "sw", cls: "-bottom-1 -left-1", cursor: "nesw-resize" },
+  { id: "w", cls: "top-1/2 -left-1 -translate-y-1/2", cursor: "ew-resize" },
+];
+
+export const CaptureOverlay: React.FC = () => {
+  const { settings } = useSettingsStore();
+  const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
+
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rgbaRef = useRef<Uint8Array | null>(null);
+  const loadSeqRef = useRef(0);
+  const actionBusyRef = useRef(false);
+  const textCommittedRef = useRef(false);
+
+  const [session, setSession] = useState<CaptureMetadata | null>(null);
+  const [imageReady, setImageReady] = useState(false);
+  const [viewport, setViewport] = useState<{ w: number; h: number }>({
+    w: typeof window !== "undefined" ? window.innerWidth : 1920,
+    h: typeof window !== "undefined" ? window.innerHeight : 1080,
+  });
+
+  // Selection, Move, Resize & Smart Window Detection
+  const [hoveredWin, setHoveredWin] = useState<DetectedWindow | null>(null);
+  const [selection, setSelection] = useState<SelectionRect | null>(null);
+  const [dragState, setDragState] = useState<DragState | null>(null);
+
+  // Magnifier & Color Picker
+  const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [pixelColor, setPixelColor] = useState<{ hex: string; rgb: string }>({
+    hex: "#000000",
+    rgb: "0, 0, 0",
+  });
+  const [showRgb, setShowRgb] = useState(false);
+
+  // Non-destructive Vector Annotations
+  const [activeTool, setActiveTool] = useState<AnnotationTool>("none");
+  const [activeColor, setActiveColor] = useState("#D92B3A");
+  const [strokeWidth, setStrokeWidth] = useState(3);
+  const [annotations, setAnnotations] = useState<VectorAnnotation[]>([]);
+  const [redoStack, setRedoStack] = useState<VectorAnnotation[]>([]);
+  const [draftAnno, setDraftAnno] = useState<VectorAnnotation | null>(null);
+  const [textInput, setTextInput] = useState<{ x: number; y: number; value: string } | null>(null);
+
+  // In-Place Offline OCR State (always reads raw un-annotated base pixels)
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
+  const [selectedOcrIds, setSelectedOcrIds] = useState<Set<string>>(new Set());
+
+  // WeChat-Style In-Place Translation State
+  const [trLoading, setTrLoading] = useState(false);
+  const [trResult, setTrResult] = useState<InPlaceTranslateResult | null>(null);
+  const [targetLang, setTargetLang] = useState<string>("auto");
+  const [comparingOriginal, setComparingOriginal] = useState(false);
+  const [sweepKey, setSweepKey] = useState(0);
+
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const flashToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 1900);
+  }, []);
+
+  const clearOverlayState = useCallback(() => {
+    setSelection(null);
+    setHoveredWin(null);
+    setDragState(null);
+    setAnnotations([]);
+    setRedoStack([]);
+    setDraftAnno(null);
+    setActiveTool("none");
+    setTextInput(null);
+    setOcrLoading(false);
+    setOcrResult(null);
+    setSelectedOcrIds(new Set());
+    setTrLoading(false);
+    setTrResult(null);
+    setTargetLang("auto");
+    setComparingOriginal(false);
+  }, []);
+
+  const loadSessionImage = useCallback(
+    async (meta: CaptureMetadata) => {
+      const seq = ++loadSeqRef.current;
+      setSession(meta);
+      clearOverlayState();
+      setImageReady(false);
+      rgbaRef.current = null;
+      actionBusyRef.current = false;
+
+      try {
+        const bytes = await getCaptureImageBytes();
+        if (seq !== loadSeqRef.current) return;
+
+        const canvas = bgCanvasRef.current;
+        if (canvas) {
+          const expectedRgbaLen = meta.width * meta.height * 4;
+          if (bytes.byteLength === expectedRgbaLen && meta.width > 0 && meta.height > 0) {
+            canvas.width = meta.width;
+            canvas.height = meta.height;
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            if (ctx) {
+              const clamped = new Uint8ClampedArray(
+                bytes.buffer as ArrayBuffer,
+                bytes.byteOffset,
+                bytes.byteLength
+              );
+              ctx.putImageData(new ImageData(clamped, meta.width, meta.height), 0, 0);
+            }
+            rgbaRef.current = bytes;
+            setImageReady(true);
+          } else {
+            const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
+            const bitmap = await createImageBitmap(blob);
+            if (seq !== loadSeqRef.current) {
+              bitmap.close();
+              return;
+            }
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            ctx?.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            setImageReady(true);
+          }
+        }
+        // IMPORTANT: Never gate notifyCaptureReady() on requestAnimationFrame!
+        // On Windows WebView2, rAF is suspended on hidden (visible: false) windows.
+        await notifyCaptureReady();
+      } catch (err) {
+        console.error("Failed to load capture image:", err);
+        if (seq === loadSeqRef.current) {
+          await notifyCaptureReady();
+        }
+      }
+    },
+    [clearOverlayState]
+  );
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Listen to backend pre-warmed capture:ready and capture:clear events (StrictMode-safe & window-scoped)
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenReady: (() => void) | undefined;
+    let unlistenClear: (() => void) | undefined;
+    const win = getCurrentWindow();
+
+    (async () => {
+      const existing = await getCaptureSession();
+      if (!disposed && existing) {
+        await loadSessionImage(existing);
+      }
+      const fnReady = await win.listen<CaptureMetadata>("capture:ready", (event) => {
+        void loadSessionImage(event.payload);
+      });
+      if (disposed) {
+        fnReady();
+        return;
+      }
+      unlistenReady = fnReady;
+
+      const fnClear = await win.listen("capture:clear", () => {
+        loadSeqRef.current += 1;
+        rgbaRef.current = null;
+        actionBusyRef.current = false;
+        clearOverlayState();
+        setImageReady(false);
+        const c = bgCanvasRef.current;
+        if (c) {
+          c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+        }
+      });
+      if (disposed) {
+        fnClear();
+        return;
+      }
+      unlistenClear = fnClear;
+    })();
+
+    return () => {
+      disposed = true;
+      unlistenReady?.();
+      unlistenClear?.();
+    };
+  }, [loadSessionImage, clearOverlayState]);
+
+  const toCanvasCoords = useCallback((clientX: number, clientY: number) => {
+    const canvas = bgCanvasRef.current;
+    if (!canvas || canvas.width === 0) return { x: clientX, y: clientY };
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const scaleY = canvas.height / Math.max(1, rect.height);
+    return {
+      x: Math.max(0, Math.min(canvas.width, Math.round((clientX - rect.left) * scaleX))),
+      y: Math.max(0, Math.min(canvas.height, Math.round((clientY - rect.top) * scaleY))),
+    };
+  }, []);
+
+  const toCssRect = useCallback((r: SelectionRect) => {
+    const canvas = bgCanvasRef.current;
+    if (!canvas || canvas.width === 0) return r;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width / Math.max(1, canvas.width);
+    const scaleY = rect.height / Math.max(1, canvas.height);
+    return {
+      x: r.x * scaleX,
+      y: r.y * scaleY,
+      w: r.w * scaleX,
+      h: r.h * scaleY,
+    };
+  }, []);
+
+  // Draw 11x11 Pixel Magnifier with crisp pixel grid overlay
+  const updateMagnifier = useCallback((px: number, py: number) => {
+    const src = bgCanvasRef.current;
+    const mag = magCanvasRef.current;
+    if (!src || !mag || src.width === 0) return;
+    const sctx = src.getContext("2d", { willReadFrequently: true });
+    const mctx = mag.getContext("2d");
+    if (!sctx || !mctx) return;
+
+    const cols = 11;
+    const rows = 7;
+    const halfX = Math.floor(cols / 2);
+    const halfY = Math.floor(rows / 2);
+    const sx = Math.max(0, Math.min(src.width - 1, px));
+    const sy = Math.max(0, Math.min(src.height - 1, py));
+
+    mctx.imageSmoothingEnabled = false;
+    mctx.clearRect(0, 0, mag.width, mag.height);
+    mctx.drawImage(src, sx - halfX, sy - halfY, cols, rows, 0, 0, mag.width, mag.height);
+
+    // Subtle 1px pixel grid lines
+    const cellW = mag.width / cols;
+    const cellH = mag.height / rows;
+    mctx.strokeStyle = "rgba(255,255,255,0.12)";
+    mctx.lineWidth = 1;
+    mctx.beginPath();
+    for (let i = 1; i < cols; i++) {
+      const gx = Math.round(i * cellW) + 0.5;
+      mctx.moveTo(gx, 0);
+      mctx.lineTo(gx, mag.height);
+    }
+    for (let j = 1; j < rows; j++) {
+      const gy = Math.round(j * cellH) + 0.5;
+      mctx.moveTo(0, gy);
+      mctx.lineTo(mag.width, gy);
+    }
+    mctx.stroke();
+
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    const raw = rgbaRef.current;
+    if (raw && raw.length >= (sy * src.width + sx + 1) * 4) {
+      const off = (sy * src.width + sx) * 4;
+      r = raw[off];
+      g = raw[off + 1];
+      b = raw[off + 2];
+    } else {
+      const data = sctx.getImageData(sx, sy, 1, 1).data;
+      r = data[0];
+      g = data[1];
+      b = data[2];
+    }
+    const hex = `#${[r, g, b]
+      .map((v) => v.toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase()}`;
+    setPixelColor({ hex, rgb: `${r}, ${g}, ${b}` });
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    const canvas = bgCanvasRef.current;
+    if (actionBusyRef.current || !canvas || !selection || selection.w < 2 || selection.h < 2) return;
+    actionBusyRef.current = true;
+    try {
+      const png =
+        trResult && !comparingOriginal
+          ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
+          : await exportSelectionPng(canvas, selection, annotations);
+      await copyImageToClipboard(png);
+      await dismissCapture();
+    } catch (err) {
+      flashToast(`Copy failed: ${String(err)}`);
+    } finally {
+      actionBusyRef.current = false;
+    }
+  }, [selection, annotations, trResult, comparingOriginal, flashToast]);
+
+  const handlePin = useCallback(async () => {
+    const canvas = bgCanvasRef.current;
+    if (actionBusyRef.current || !canvas || !selection || !session || selection.w < 2 || selection.h < 2) return;
+    actionBusyRef.current = true;
+    try {
+      const origPng = await exportSelectionPng(canvas, selection, annotations);
+      const transPng = trResult
+        ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
+        : undefined;
+      await createPin({
+        pngBytes: origPng,
+        translatedPngBytes: transPng,
+        x: session.originX + selection.x,
+        y: session.originY + selection.y,
+        width: selection.w,
+        height: selection.h,
+      });
+    } catch (err) {
+      flashToast(`Pin failed: ${String(err)}`);
+    } finally {
+      actionBusyRef.current = false;
+    }
+  }, [selection, annotations, session, trResult, flashToast]);
+
+  const handleSave = useCallback(async () => {
+    const canvas = bgCanvasRef.current;
+    if (actionBusyRef.current || !canvas || !selection || selection.w < 2 || selection.h < 2) return;
+    actionBusyRef.current = true;
+    let saved = false;
+    try {
+      if (isTauri()) {
+        await getCurrentWindow().setAlwaysOnTop(false);
+      }
+      const filePath = await save({
+        defaultPath: `PinTrans_${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`,
+        filters: [{ name: "PNG Image", extensions: ["png"] }],
+      });
+      if (!filePath) return;
+      const png =
+        trResult && !comparingOriginal
+          ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
+          : await exportSelectionPng(canvas, selection, annotations);
+      await saveImageToFile(filePath, png);
+      saved = true;
+      await dismissCapture();
+    } catch (err) {
+      flashToast(`Save failed: ${String(err)}`);
+    } finally {
+      if (!saved && isTauri()) {
+        void getCurrentWindow().setAlwaysOnTop(true);
+      }
+      actionBusyRef.current = false;
+    }
+  }, [selection, annotations, trResult, comparingOriginal, flashToast]);
+
+  const handleUndo = useCallback(() => {
+    setAnnotations((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r, last]);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setAnnotations((a) => [...a, last]);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const triggerOcrForSelection = useCallback(
+    async (selOverride?: SelectionRect) => {
+      const targetSel = selOverride ?? selection;
+      const canvas = bgCanvasRef.current;
+      if (!canvas || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
+
+      // Toggle off if OCR is already active
+      if (!selOverride && ocrResult) {
+        setOcrResult(null);
+        setSelectedOcrIds(new Set());
+        return;
+      }
+
+      setActiveTool("none");
+      setOcrLoading(true);
+      try {
+        // Strictly export RAW base image without vector annotations for OCR accuracy
+        const rawPng = await exportSelectionPng(canvas, targetSel, []);
+        const res = await runOcr(rawPng, "ch");
+        setOcrResult(res);
+        setSelectedOcrIds(new Set());
+        if (res.rawLines.length === 0) {
+          flashToast(settings.language === "zh-CN" ? "未检测到可识别文字" : "No text detected");
+        } else if (res.fallbackNotice) {
+          flashToast(res.fallbackNotice);
+        }
+      } catch (err) {
+        flashToast(`OCR Error: ${String(err)}`);
+      } finally {
+        setOcrLoading(false);
+      }
+    },
+    [selection, ocrResult, flashToast, settings.language]
+  );
+
+  const copyOcrLines = useCallback(
+    async (copyAll: boolean) => {
+      if (!ocrResult) return;
+      const picked = copyAll
+        ? ocrResult.rawLines
+        : ocrResult.rawLines.filter((l) => selectedOcrIds.has(l.id));
+      if (picked.length === 0) return;
+      const text = picked.map((l) => l.text).join("\n");
+      await copyTextToClipboard(text);
+      flashToast(
+        settings.language === "zh-CN"
+          ? `已复制 ${picked.length} 处识别文本`
+          : `Copied ${picked.length} text lines`
+      );
+    },
+    [ocrResult, selectedOcrIds, flashToast, settings.language]
+  );
+
+  const handleQuickCopyLine = useCallback(
+    async (line: OcrLine) => {
+      await copyTextToClipboard(line.text);
+      flashToast(settings.language === "zh-CN" ? "已复制该行文本" : "Copied line");
+    },
+    [flashToast, settings.language]
+  );
+
+  const triggerTranslateForSelection = useCallback(
+    async (opts?: { selOverride?: SelectionRect; langOverride?: string; forceRun?: boolean }) => {
+      const targetSel = opts?.selOverride ?? selection;
+      const canvas = bgCanvasRef.current;
+      if (!canvas || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
+
+      // Toggle off when user clicks Translate button again without changing language
+      if (!opts?.forceRun && !opts?.selOverride && !opts?.langOverride && trResult) {
+        setTrResult(null);
+        setComparingOriginal(false);
+        return;
+      }
+
+      const nextLang = opts?.langOverride ?? targetLang;
+      setActiveTool("none");
+      setOcrResult(null);
+      setSelectedOcrIds(new Set());
+      setTrLoading(true);
+      setComparingOriginal(false);
+
+      try {
+        const cached = opts?.selOverride ? null : trResult?.ocr ?? ocrResult ?? null;
+        const rawPng = cached ? new Uint8Array(0) : await exportSelectionPng(canvas, targetSel, []);
+        const res = await runInPlaceTranslate({
+          pngBytes: rawPng,
+          targetLang: nextLang,
+          cachedOcr: cached,
+        });
+        setTrResult(res);
+        setSweepKey((k) => k + 1);
+        if (res.blocks.length === 0) {
+          flashToast(settings.language === "zh-CN" ? "未检测到可翻译文字" : "No text to translate");
+        }
+      } catch (err) {
+        flashToast(`${String(err)}`);
+      } finally {
+        setTrLoading(false);
+      }
+    },
+    [selection, trResult, ocrResult, targetLang, flashToast, settings.language]
+  );
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (textInput) {
+        if (e.key === "Escape") {
+          textCommittedRef.current = true;
+          setTextInput(null);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (ocrResult) {
+          setOcrResult(null);
+          setSelectedOcrIds(new Set());
+        } else if (trResult) {
+          setTrResult(null);
+          setComparingOriginal(false);
+        } else if (activeTool !== "none") {
+          setActiveTool("none");
+        } else {
+          void dismissCapture();
+        }
+      } else if (e.key === " " && trResult) {
+        e.preventDefault();
+        setComparingOriginal((v) => {
+          const next = !v;
+          if (!next) setSweepKey((k) => k + 1);
+          return next;
+        });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        if (ocrResult) {
+          e.preventDefault();
+          void copyOcrLines(selectedOcrIds.size === 0);
+        } else if (selection && selection.w >= 2 && selection.h >= 2) {
+          e.preventDefault();
+          void handleCopy();
+        }
+      } else if (e.key === "Enter" && selection) {
+        e.preventDefault();
+        void handleCopy();
+      } else if (e.key === "F3" && selection) {
+        e.preventDefault();
+        void handlePin();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && selection) {
+        e.preventDefault();
+        void handleSave();
+      } else if (e.key.toLowerCase() === "c" && !selection) {
+        void copyTextToClipboard(showRgb ? `rgb(${pixelColor.rgb})` : pixelColor.hex);
+        flashToast(showRgb ? `rgb(${pixelColor.rgb})` : pixelColor.hex);
+      } else if (e.key === "Shift" && !selection) {
+        setShowRgb((v) => !v);
+      } else if (selection && !e.ctrlKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === "r") setActiveTool((v) => (v === "rect" ? "none" : "rect"));
+        else if (k === "a") setActiveTool((v) => (v === "arrow" ? "none" : "arrow"));
+        else if (k === "m") setActiveTool((v) => (v === "mosaic" ? "none" : "mosaic"));
+        else if (k === "t") setActiveTool((v) => (v === "text" ? "none" : "text"));
+        else if (k === "o") void triggerOcrForSelection();
+        else if (k === "e") void triggerTranslateForSelection();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    textInput,
+    activeTool,
+    ocrResult,
+    trResult,
+    selectedOcrIds,
+    selection,
+    handleCopy,
+    handlePin,
+    handleSave,
+    handleUndo,
+    handleRedo,
+    copyOcrLines,
+    triggerOcrForSelection,
+    triggerTranslateForSelection,
+    showRgb,
+    pixelColor,
+    flashToast,
+  ]);
+
+  const startResize = (handle: ResizeHandle, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!selection) return;
+    setOcrResult(null);
+    setSelectedOcrIds(new Set());
+    setTrResult(null);
+    setComparingOriginal(false);
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+    setDragState({
+      kind: "resize",
+      handle,
+      startX: pt.x,
+      startY: pt.y,
+      initial: { ...selection },
+    });
+  };
+
+  const onStageMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 2) {
+      if (selection) {
+        clearOverlayState();
+      } else {
+        void dismissCapture();
+      }
+      return;
+    }
+    if (e.button !== 0 || (e.target as HTMLElement).closest("[data-capture-ui]")) return;
+
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+
+    if (selection) {
+      const inside =
+        pt.x >= selection.x &&
+        pt.x <= selection.x + selection.w &&
+        pt.y >= selection.y &&
+        pt.y <= selection.y + selection.h;
+
+      if (inside && activeTool !== "none") {
+        const localX = pt.x - selection.x;
+        const localY = pt.y - selection.y;
+        if (activeTool === "text") {
+          textCommittedRef.current = false;
+          setTextInput({ x: localX, y: localY, value: "" });
+          return;
+        }
+        const id = crypto.randomUUID();
+        if (activeTool === "rect") {
+          setDraftAnno({
+            id,
+            type: "rect",
+            x: localX,
+            y: localY,
+            w: 0,
+            h: 0,
+            color: activeColor,
+            strokeWidth,
+          });
+        } else if (activeTool === "arrow") {
+          setDraftAnno({
+            id,
+            type: "arrow",
+            x1: localX,
+            y1: localY,
+            x2: localX,
+            y2: localY,
+            color: activeColor,
+            strokeWidth,
+          });
+        } else if (activeTool === "mosaic") {
+          setDraftAnno({
+            id,
+            type: "mosaic",
+            x: localX,
+            y: localY,
+            w: 0,
+            h: 0,
+            blockSize: strokeWidth * 4,
+          });
+        }
+        return;
+      }
+
+      // Move confirmed selection box smoothly when no annotation tool is active
+      if (inside && activeTool === "none") {
+        setOcrResult(null);
+        setSelectedOcrIds(new Set());
+        setTrResult(null);
+        setComparingOriginal(false);
+        setDragState({
+          kind: "move",
+          startX: pt.x,
+          startY: pt.y,
+          initial: { ...selection },
+        });
+        return;
+      }
+    }
+
+    // Preserve currently hovered smart window before clearing overlay state
+    const clickedWin = !selection ? hoveredWin : null;
+    clearOverlayState();
+    setDragState({ kind: "create", originX: pt.x, originY: pt.y, pendingWin: clickedWin });
+    setSelection({ x: pt.x, y: pt.y, w: 0, h: 0 });
+  };
+
+  const onStageMouseMove = (e: React.MouseEvent) => {
+    setCursor({ x: e.clientX, y: e.clientY });
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+    const canvas = bgCanvasRef.current;
+
+    if (
+      imageReady &&
+      settings.showMagnifier &&
+      (!selection || dragState?.kind === "create" || dragState?.kind === "resize")
+    ) {
+      updateMagnifier(pt.x, pt.y);
+    }
+
+    if (draftAnno && selection) {
+      const localX = Math.max(0, Math.min(selection.w, pt.x - selection.x));
+      const localY = Math.max(0, Math.min(selection.h, pt.y - selection.y));
+      if (draftAnno.type === "rect" || draftAnno.type === "mosaic") {
+        setDraftAnno({ ...draftAnno, w: localX - draftAnno.x, h: localY - draftAnno.y });
+      } else if (draftAnno.type === "arrow") {
+        setDraftAnno({ ...draftAnno, x2: localX, y2: localY });
+      }
+      return;
+    }
+
+    if (dragState && canvas) {
+      if (dragState.kind === "create") {
+        setSelection({
+          x: Math.min(dragState.originX, pt.x),
+          y: Math.min(dragState.originY, pt.y),
+          w: Math.abs(pt.x - dragState.originX),
+          h: Math.abs(pt.y - dragState.originY),
+        });
+      } else if (dragState.kind === "move") {
+        const dx = pt.x - dragState.startX;
+        const dy = pt.y - dragState.startY;
+        const nx = Math.max(0, Math.min(canvas.width - dragState.initial.w, dragState.initial.x + dx));
+        const ny = Math.max(0, Math.min(canvas.height - dragState.initial.h, dragState.initial.y + dy));
+        setSelection({ ...dragState.initial, x: nx, y: ny });
+      } else if (dragState.kind === "resize") {
+        const { handle, initial } = dragState;
+        let left = initial.x;
+        let top = initial.y;
+        let right = initial.x + initial.w;
+        let bottom = initial.y + initial.h;
+
+        if (handle.includes("w")) left = Math.min(right - 8, Math.max(0, pt.x));
+        if (handle.includes("e")) right = Math.max(left + 8, Math.min(canvas.width, pt.x));
+        if (handle.includes("n")) top = Math.min(bottom - 8, Math.max(0, pt.y));
+        if (handle.includes("s")) bottom = Math.max(top + 8, Math.min(canvas.height, pt.y));
+
+        setSelection({ x: left, y: top, w: right - left, h: bottom - top });
+      }
+      return;
+    }
+
+    if (!selection && session && settings.smartWindowDetect) {
+      const hit =
+        session.windows.find(
+          (w) => pt.x >= w.x && pt.x <= w.x + w.width && pt.y >= w.y && pt.y <= w.y + w.height
+        ) ?? null;
+      setHoveredWin(hit);
+    }
+  };
+
+  const onStageMouseUp = useCallback(() => {
+    if (draftAnno) {
+      const valid =
+        (draftAnno.type === "arrow" &&
+          Math.hypot(draftAnno.x2 - draftAnno.x1, draftAnno.y2 - draftAnno.y1) > 6) ||
+        ((draftAnno.type === "rect" || draftAnno.type === "mosaic") &&
+          Math.abs(draftAnno.w) > 4 &&
+          Math.abs(draftAnno.h) > 4);
+      if (valid) {
+        setAnnotations((prev) => [...prev, draftAnno]);
+        setRedoStack([]);
+      }
+      setDraftAnno(null);
+      return;
+    }
+
+    if (dragState) {
+      const wasCreate = dragState.kind === "create";
+      const pendingWin = dragState.kind === "create" ? dragState.pendingWin : null;
+      setDragState(null);
+      let finalSel = selection;
+      if (wasCreate && selection && selection.w < 6 && selection.h < 6) {
+        if (pendingWin) {
+          finalSel = {
+            x: pendingWin.x,
+            y: pendingWin.y,
+            w: pendingWin.width,
+            h: pendingWin.height,
+          };
+          setSelection(finalSel);
+        } else {
+          finalSel = null;
+          setSelection(null);
+        }
+      }
+      // One-shot shortcuts automatically trigger OCR (Ctrl+Shift+O) or Translate (Alt+F1) upon release
+      if (wasCreate && finalSel && finalSel.w >= 8 && finalSel.h >= 8) {
+        if (session?.mode === "ocr") {
+          void triggerOcrForSelection(finalSel);
+        } else if (session?.mode === "translate") {
+          void triggerTranslateForSelection({ selOverride: finalSel, forceRun: true });
+        }
+      }
+    }
+  }, [draftAnno, dragState, selection, session, triggerOcrForSelection, triggerTranslateForSelection]);
+
+  useEffect(() => {
+    if (!dragState && !draftAnno) return;
+    const onWinUp = () => onStageMouseUp();
+    window.addEventListener("mouseup", onWinUp);
+    return () => window.removeEventListener("mouseup", onWinUp);
+  }, [dragState, draftAnno, onStageMouseUp]);
+
+  const commitTextAnnotation = () => {
+    if (textCommittedRef.current) return;
+    textCommittedRef.current = true;
+    if (textInput && textInput.value.trim()) {
+      setAnnotations((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          type: "text",
+          x: textInput.x,
+          y: textInput.y + 16,
+          text: textInput.value.trim(),
+          color: activeColor,
+          fontSize: strokeWidth * 5 + 8,
+        },
+      ]);
+      setRedoStack([]);
+    }
+    setTextInput(null);
+  };
+
+  const activeRect = selection && selection.w > 2 && selection.h > 2 ? toCssRect(selection) : null;
+  const detectRect =
+    !activeRect && hoveredWin
+      ? toCssRect({
+          x: hoveredWin.x,
+          y: hoveredWin.y,
+          w: hoveredWin.width,
+          h: hoveredWin.height,
+        })
+      : null;
+
+  const showMagnifier =
+    settings.showMagnifier &&
+    imageReady &&
+    (!activeRect || dragState?.kind === "create" || dragState?.kind === "resize");
+  const magLeft = cursor.x + 24 + 146 > viewport.w ? cursor.x - 160 : cursor.x + 20;
+  const magTop = cursor.y + 24 + 150 > viewport.h ? cursor.y - 162 : cursor.y + 20;
+
+  // Smart viewport-clamped toolbar placement (never clipped on narrow or edge selections)
+  const toolbarEstW = 540;
+  const toolbarEstH = activeTool !== "none" ? 90 : 44;
+  let tbLeft = 8;
+  let tbTop = 8;
+  if (activeRect) {
+    tbLeft = Math.max(8, Math.min(viewport.w - toolbarEstW - 8, activeRect.x + activeRect.w - toolbarEstW));
+    const spaceBelow = viewport.h - (activeRect.y + activeRect.h);
+    const spaceAbove = activeRect.y;
+    if (spaceBelow >= toolbarEstH + 12) {
+      tbTop = activeRect.y + activeRect.h + 8;
+    } else if (spaceAbove >= toolbarEstH + 12) {
+      tbTop = activeRect.y - toolbarEstH - 8;
+    } else {
+      tbTop = Math.max(8, activeRect.y + activeRect.h - toolbarEstH - 10);
+    }
+  }
+
+  return (
+    <div
+      className="relative h-screen w-screen overflow-hidden cursor-crosshair select-none"
+      onMouseDown={onStageMouseDown}
+      onMouseMove={onStageMouseMove}
+      onMouseUp={onStageMouseUp}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <canvas ref={bgCanvasRef} className="block h-full w-full" />
+
+      {!activeRect && <div className="pointer-events-none absolute inset-0 bg-black/38" />}
+
+      {/* Smart Window Detection Highlight */}
+      {detectRect && (
+        <div
+          style={{
+            left: detectRect.x,
+            top: detectRect.y,
+            width: detectRect.w,
+            height: detectRect.h,
+          }}
+          className="pointer-events-none absolute z-15 border-2 border-[#38BDF8] shadow-[0_0_0_9999px_rgba(0,0,0,0.34),inset_0_0_0_1px_rgba(255,255,255,0.28)]"
+        >
+          <div className="mono absolute left-0 flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/40 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg backdrop-blur-md"
+            style={{ top: detectRect.y < 36 ? 8 : -32 }}
+          >
+            <Icon name="appWindow" size={13} className="text-[#60CDFF]" />
+            <span className="max-w-[260px] truncate">{hoveredWin?.title}</span>
+            <span className="opacity-45">·</span>
+            <span>
+              {hoveredWin?.width} × {hoveredWin?.height}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Selection Box with Working 8-Handle Resize & Body Drag */}
+      {activeRect && selection && (
+        <div
+          style={{
+            left: activeRect.x,
+            top: activeRect.y,
+            width: activeRect.w,
+            height: activeRect.h,
+            cursor: activeTool !== "none" ? "crosshair" : "move",
+          }}
+          className="absolute z-20 border-[1.5px] border-[#38BDF8] shadow-[0_0_0_9999px_rgba(0,0,0,0.50)]"
+        >
+          {/* Interactive 8 Resize Handles */}
+          {HANDLES.map((h) => (
+            <div
+              key={h.id}
+              data-capture-ui
+              onMouseDown={(e) => startResize(h.id, e)}
+              style={{ cursor: h.cursor }}
+              className={`absolute z-30 h-2.5 w-2.5 rounded-[2px] border-[1.5px] border-[#0067C0] bg-white shadow-sm ${h.cls}`}
+            />
+          ))}
+
+          {/* Top-Left Dimension Pill (flips inside if selection touches top screen edge) */}
+          <div
+            style={{ top: activeRect.y < 30 ? 6 : -28 }}
+            className="mono pointer-events-none absolute left-0 flex h-6 items-center gap-2 rounded-[6px] border border-white/15 bg-[#121216]/90 px-2.5 text-[11.5px] text-[#F4F4F6] shadow-md backdrop-blur-md"
+          >
+            <span>
+              {Math.round(selection.w)} × {Math.round(selection.h)}
+            </span>
+          </div>
+
+          {/* WeChat-Style In-Place Overlay Translation (beneath independent vector annotations!) */}
+          {trResult && (
+            <InPlaceTranslateView
+              result={trResult}
+              visible={!comparingOriginal}
+              sourceCanvas={bgCanvasRef.current}
+              selection={selection}
+              sweepKey={sweepKey}
+            />
+          )}
+
+          <AnnotationCanvas
+            selection={selection}
+            annotations={annotations}
+            draft={draftAnno}
+            sourceCanvas={bgCanvasRef.current}
+          />
+
+          {/* Floating In-Place Translation Control Strip */}
+          {(trLoading || trResult) && !ocrResult && (
+            <div
+              data-capture-ui
+              style={{
+                top: activeRect.y < 44 ? 8 : -40,
+                right: 0,
+                background: "var(--bg-acrylic-strong)",
+                borderColor: "var(--border-2)",
+                boxShadow: "var(--shadow-flyout)",
+              }}
+              className="animate-fly-in absolute z-45 flex items-center gap-1.5 rounded-[9px] border px-2 py-1 text-[11.5px] whitespace-nowrap backdrop-blur-2xl"
+            >
+              {trLoading ? (
+                <span className="flex items-center gap-1.5 px-1 text-[var(--accent)]">
+                  <Icon name="refreshCw" size={12} className="animate-spin" />
+                  <span>
+                    {settings.language === "zh-CN"
+                      ? "正在识别并原位翻译..."
+                      : "Translating in-place..."}
+                  </span>
+                </span>
+              ) : (
+                trResult && (
+                  <>
+                    <select
+                      value={targetLang}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setTargetLang(next);
+                        void triggerTranslateForSelection({ langOverride: next, forceRun: true });
+                      }}
+                      className="h-6 cursor-pointer rounded-[5px] border px-1.5 text-[11px]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        borderColor: "var(--border-2)",
+                        color: "var(--fg-primary)",
+                      }}
+                    >
+                      <option value="auto">
+                        {settings.language === "zh-CN"
+                          ? `自动 (${trResult.sourceLang} → ${trResult.targetLang})`
+                          : `Auto (${trResult.sourceLang} → ${trResult.targetLang})`}
+                      </option>
+                      <option value="zh-CN">简体中文</option>
+                      <option value="en">English</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">한국어</option>
+                    </select>
+                    <span
+                      className="mono rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                        borderColor: "var(--accent-border)",
+                      }}
+                    >
+                      {trResult.providerUsed} · {trResult.elapsedMs}ms
+                    </span>
+                    <div className="h-3.5 w-px bg-[var(--border-2)]" />
+                    <button
+                      onClick={() => {
+                        setComparingOriginal((v) => {
+                          const next = !v;
+                          if (!next) setSweepKey((k) => k + 1);
+                          return next;
+                        });
+                      }}
+                      className={`flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 font-medium transition ${
+                        comparingOriginal
+                          ? "bg-[var(--accent-solid)] text-[var(--accent-on-solid)]"
+                          : "hover:bg-[var(--bg-subtle-hover)]"
+                      }`}
+                    >
+                      <Icon name="compare" size={12} />
+                      <span>
+                        {comparingOriginal
+                          ? settings.language === "zh-CN"
+                            ? "返回译图"
+                            : "Translated"
+                          : settings.language === "zh-CN"
+                          ? "对比原图"
+                          : "Original"}
+                      </span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setOcrResult(trResult.ocr);
+                        setSelectedOcrIds(new Set());
+                      }}
+                      className="flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 font-medium hover:bg-[var(--bg-subtle-hover)]"
+                    >
+                      <Icon name="textSelect" size={12} />
+                      <span>{settings.language === "zh-CN" ? "选字" : "Select"}</span>
+                    </button>
+                  </>
+                )
+              )}
+            </div>
+          )}
+
+          {/* WeChat-Style In-Place Selectable OCR Overlay */}
+          {ocrResult && (
+            <OcrSelectableLayer
+              result={ocrResult}
+              selectedIds={selectedOcrIds}
+              onChangeSelected={setSelectedOcrIds}
+              onQuickCopyLine={(line) => void handleQuickCopyLine(line)}
+            />
+          )}
+
+          {/* Contextual OCR Status & Copy Pill above Selection */}
+          {(ocrLoading || ocrResult) && (
+            <div
+              data-capture-ui
+              style={{
+                top: activeRect.y < 44 ? 8 : -38,
+                right: 0,
+                background: "var(--bg-acrylic-strong)",
+                borderColor: "var(--border-2)",
+                boxShadow: "var(--shadow-flyout)",
+              }}
+              className="animate-fly-in absolute z-45 flex items-center gap-2 rounded-[9px] border px-2.5 py-1 text-[11.5px] whitespace-nowrap backdrop-blur-2xl"
+            >
+              {ocrLoading ? (
+                <span className="flex items-center gap-1.5 text-[var(--accent)]">
+                  <Icon name="refreshCw" size={12} className="animate-spin" />
+                  <span>{settings.language === "zh-CN" ? "离线 OCR 识别中..." : "Running offline OCR..."}</span>
+                </span>
+              ) : (
+                ocrResult && (
+                  <>
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold"
+                      style={{
+                        background: "var(--success-soft)",
+                        color: "var(--success)",
+                        borderColor: "var(--success-border)",
+                      }}
+                    >
+                      ● PaddleOCR · {ocrResult.elapsedMs}ms
+                    </span>
+                    <span className="text-[var(--fg-secondary)]">
+                      {settings.language === "zh-CN"
+                        ? `已选 ${selectedOcrIds.size} / ${ocrResult.rawLines.length} 处`
+                        : `${selectedOcrIds.size} / ${ocrResult.rawLines.length} selected`}
+                    </span>
+                    <div className="h-3.5 w-px bg-[var(--border-2)]" />
+                    <button
+                      disabled={selectedOcrIds.size === 0}
+                      onClick={() => void copyOcrLines(false)}
+                      className="cursor-pointer rounded-[5px] bg-[var(--accent-soft)] px-2 py-0.5 font-medium text-[var(--accent)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {settings.language === "zh-CN" ? "复制选中" : "Copy Selected"}
+                    </button>
+                    <button
+                      disabled={ocrResult.rawLines.length === 0}
+                      onClick={() => void copyOcrLines(true)}
+                      className="cursor-pointer rounded-[5px] px-2 py-0.5 font-medium text-[var(--fg-primary)] hover:bg-[var(--bg-subtle-hover)] disabled:opacity-40"
+                    >
+                      {settings.language === "zh-CN" ? "复制全部" : "Copy All"}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setOcrResult(null);
+                        setSelectedOcrIds(new Set());
+                      }}
+                      className="cursor-pointer rounded-[5px] p-1 text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle-hover)]"
+                    >
+                      <Icon name="x" size={12} />
+                    </button>
+                  </>
+                )
+              )}
+            </div>
+          )}
+
+          {textInput && (
+            <input
+              data-capture-ui
+              autoFocus
+              value={textInput.value}
+              onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitTextAnnotation();
+                } else if (e.key === "Escape") {
+                  textCommittedRef.current = true;
+                  setTextInput(null);
+                }
+              }}
+              onBlur={commitTextAnnotation}
+              style={{
+                left: (textInput.x / Math.max(1, selection.w)) * activeRect.w,
+                top: (textInput.y / Math.max(1, selection.h)) * activeRect.h,
+                color: activeColor,
+              }}
+              className="absolute z-40 min-w-[120px] rounded border border-[#38BDF8] bg-black/70 px-2 py-0.5 text-sm font-semibold outline-none"
+              placeholder="输入标注文字..."
+            />
+          )}
+        </div>
+      )}
+
+      {/* Viewport-Clamped Floating Fluent Toolbar */}
+      {activeRect && !dragState && (
+        <div
+          data-capture-ui
+          style={{ left: tbLeft, top: tbTop }}
+          className="animate-fly-in fixed z-45 flex flex-col items-end gap-1.5"
+        >
+          {activeTool !== "none" && (
+            <div
+              className="flex items-center gap-2 rounded-[9px] border px-2.5 py-1.5 backdrop-blur-2xl"
+              style={{
+                background: "var(--bg-acrylic-strong)",
+                borderColor: "var(--border-2)",
+                boxShadow: "var(--shadow-flyout)",
+              }}
+            >
+              {STROKES.map((s) => (
+                <button
+                  key={s}
+                  onClick={() => setStrokeWidth(s)}
+                  className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] ${
+                    strokeWidth === s ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-subtle-hover)]"
+                  }`}
+                >
+                  <span
+                    style={{
+                      width: s + 3,
+                      height: s + 3,
+                      background: strokeWidth === s ? "var(--accent)" : "var(--fg-primary)",
+                    }}
+                    className="block rounded-full"
+                  />
+                </button>
+              ))}
+              <div className="mx-0.5 h-4 w-px bg-[var(--border-2)]" />
+              {PALETTE.map((c) => (
+                <button
+                  key={c}
+                  onClick={() => setActiveColor(c)}
+                  style={{
+                    background: c,
+                    boxShadow:
+                      activeColor === c
+                        ? "0 0 0 2px var(--bg-acrylic-strong), 0 0 0 3.5px var(--accent)"
+                        : undefined,
+                  }}
+                  className="h-4 w-4 cursor-pointer rounded-full border border-black/20 transition-transform hover:scale-110"
+                />
+              ))}
+              <div className="mx-0.5 h-4 w-px bg-[var(--border-2)]" />
+              <span className="text-[11px] text-[var(--fg-secondary)]">{t("vectorHint")}</span>
+            </div>
+          )}
+
+          <div
+            className="flex items-center gap-0.5 rounded-[10px] border px-1.5 py-1 backdrop-blur-2xl"
+            style={{
+              background: "var(--bg-acrylic-strong)",
+              borderColor: "var(--border-2)",
+              boxShadow: "var(--shadow-flyout), inset 0 1px 0 var(--border-specular)",
+            }}
+          >
+            <ToolBtn
+              active={activeTool === "rect"}
+              title={t("tipRect")}
+              onClick={() => setActiveTool((v) => (v === "rect" ? "none" : "rect"))}
+            >
+              <Icon name="square" />
+            </ToolBtn>
+            <ToolBtn
+              active={activeTool === "arrow"}
+              title={t("tipArrow")}
+              onClick={() => setActiveTool((v) => (v === "arrow" ? "none" : "arrow"))}
+            >
+              <Icon name="arrowUpRight" />
+            </ToolBtn>
+            <ToolBtn
+              active={activeTool === "mosaic"}
+              title={t("tipMosaic")}
+              onClick={() => setActiveTool((v) => (v === "mosaic" ? "none" : "mosaic"))}
+            >
+              <Icon name="grid" />
+            </ToolBtn>
+            <ToolBtn
+              active={activeTool === "text"}
+              title={t("tipText")}
+              onClick={() => setActiveTool((v) => (v === "text" ? "none" : "text"))}
+            >
+              <Icon name="type" />
+            </ToolBtn>
+            <ToolBtn title={t("tipUndo")} disabled={annotations.length === 0} onClick={handleUndo}>
+              <Icon name="undo" size={14} />
+            </ToolBtn>
+            <ToolBtn title={t("tipRedo")} disabled={redoStack.length === 0} onClick={handleRedo}>
+              <Icon name="redo" size={14} />
+            </ToolBtn>
+
+            <div className="mx-1 h-4 w-px bg-[var(--border-2)]" />
+
+            <ToolBtn
+              pill
+              active={Boolean(ocrResult) || ocrLoading}
+              title={t("tipOcr")}
+              onClick={() => void triggerOcrForSelection()}
+            >
+              <Icon name="textSelect" size={14} />
+              <span>{ocrLoading ? "..." : "OCR"}</span>
+            </ToolBtn>
+            <ToolBtn
+              pill
+              active={Boolean(trResult) || trLoading}
+              title={t("tipTranslate")}
+              onClick={() => void triggerTranslateForSelection()}
+            >
+              <Icon name="languages" size={14} />
+              <span>{trLoading ? "..." : t("btnTranslate")}</span>
+            </ToolBtn>
+
+            <div className="mx-1 h-4 w-px bg-[var(--border-2)]" />
+
+            <ToolBtn title={t("tipPin")} onClick={() => void handlePin()}>
+              <Icon name="pin" size={14} />
+              <span>{t("btnPin")}</span>
+            </ToolBtn>
+            <ToolBtn title={t("tipSave")} onClick={() => void handleSave()}>
+              <Icon name="save" size={14} />
+            </ToolBtn>
+            <ToolBtn danger title={t("tipClose")} onClick={() => void dismissCapture()}>
+              <Icon name="x" size={14} />
+            </ToolBtn>
+            <button
+              title={t("tipCopy")}
+              onClick={() => void handleCopy()}
+              className="ml-0.5 flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] bg-[#0F7B0F] px-3 text-[12px] font-semibold text-white transition hover:bg-[#139113]"
+            >
+              <Icon name="check" size={14} />
+              <span>{t("btnCopy")}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pixel Magnifier Loupe */}
+      {showMagnifier && (
+        <div
+          style={{ left: magLeft, top: magTop }}
+          className="pointer-events-none fixed z-50 w-[140px] overflow-hidden rounded-[10px] border border-white/15 bg-[#141418]/95 shadow-2xl"
+        >
+          <div className="relative h-[88px] w-[140px]">
+            <canvas ref={magCanvasRef} width={140} height={88} className="block h-full w-full" />
+            <div className="absolute left-1/2 top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 border-2 border-[#60CDFF] shadow-[0_0_0_1px_rgba(0,0,0,0.8)]" />
+          </div>
+          <div className="mono flex flex-col gap-0.5 px-2 py-1.5 text-[10.5px] text-[#F4F4F6]">
+            <div className="flex justify-between">
+              <span className="opacity-60">POS</span>
+              <span>
+                {toCanvasCoords(cursor.x, cursor.y).x}, {toCanvasCoords(cursor.x, cursor.y).y}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1">
+                <i
+                  style={{ background: pixelColor.hex }}
+                  className="inline-block h-2.5 w-2.5 rounded-[2px] border border-white/40"
+                />
+                {showRgb ? "RGB" : "HEX"}
+              </span>
+              <span>{showRgb ? pixelColor.rgb : pixelColor.hex}</span>
+            </div>
+            <div className="text-[9.5px] text-[#94A3B8]">{t("magHint")}</div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-12 left-1/2 z-60 -translate-x-1/2 rounded-full border border-white/15 bg-[#121216]/94 px-4 py-1.5 text-[12.5px] text-[#F4F4F6] shadow-xl backdrop-blur-md">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface ToolBtnProps {
+  children: React.ReactNode;
+  active?: boolean;
+  pill?: boolean;
+  danger?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onClick: () => void;
+}
+
+const ToolBtn: React.FC<ToolBtnProps> = ({
+  children,
+  active,
+  pill,
+  danger,
+  disabled,
+  title,
+  onClick,
+}) => (
+  <button
+    title={title}
+    disabled={disabled}
+    onClick={onClick}
+    className={`flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-35 ${
+      active
+        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+        : pill
+        ? "border border-[var(--border-1)] bg-[var(--bg-subtle)] text-[var(--fg-primary)] hover:border-[var(--accent-border)] hover:text-[var(--accent)]"
+        : danger
+        ? "text-[var(--fg-primary)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+        : "text-[var(--fg-primary)] hover:bg-[var(--bg-subtle-hover)]"
+    }`}
+  >
+    {children}
+  </button>
+);
