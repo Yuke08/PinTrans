@@ -1,6 +1,6 @@
 [package]
 name = "pintrans"
-version = "0.1.0"
+version = "0.1.1"
 description = "Windows minimalist screenshot pinning with WeChat-style in-place OCR and overlay translation"
 authors = ["PinTrans Contributors"]
 license = "MIT"

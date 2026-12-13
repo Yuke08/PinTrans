@@ -330,7 +330,7 @@ export const SettingsPage: React.FC = () => {
           >
             <div className="flex items-center justify-between">
               <strong className="text-[var(--fg-primary)]">PinTrans</strong>
-              <span className="mono text-[10.5px]">v0.1.0</span>
+              <span className="mono text-[10.5px]">v0.1.1</span>
             </div>
             <span>{t("navFooter")}</span>
           </div>
@@ -1074,7 +1074,7 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <div className="flex items-center gap-2 text-[18px] font-bold">
                       <span>PinTrans</span>
-                      <StatusPill tone="blue">v0.1.0</StatusPill>
+                      <StatusPill tone="blue">v0.1.1</StatusPill>
                       <StatusPill tone="green">MIT License</StatusPill>
                     </div>
                     <div className="mt-0.5 text-[12.5px] text-[var(--fg-secondary)]">
