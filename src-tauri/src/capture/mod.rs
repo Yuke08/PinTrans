@@ -1,8 +1,6 @@
 use crate::state::{CaptureMetadata, CaptureSession, DetectedWindow, MonitorInfo};
 #[cfg(test)]
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-#[cfg(test)]
-use image::ImageEncoder;
+use crate::system::encode_rgb24_to_png;
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -13,8 +11,8 @@ use windows::Win32::{
         Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
             EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
-            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR,
-            MONITORINFO, SRCCOPY,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO,
+            SRCCOPY,
         },
     },
     System::Threading::GetCurrentProcessId,
@@ -32,18 +30,122 @@ use windows::Win32::{
     },
 };
 
+pub const BMP_HEADER_SIZE: usize = 54;
+
+#[inline]
+pub fn bmp24_stride(width: u32) -> usize {
+    (((width as usize) * 3) + 3) & !3
+}
+
+/// Writes a standard 54-byte 24-bit top-down BGR BMP header into `dst[..54]`.
+fn write_bmp24_header(dst: &mut [u8], width: u32, height: u32, pixel_data_len: usize) {
+    let file_size = (BMP_HEADER_SIZE + pixel_data_len) as u32;
+    dst[0] = b'B';
+    dst[1] = b'M';
+    dst[2..6].copy_from_slice(&file_size.to_le_bytes());
+    dst[6..10].copy_from_slice(&0u32.to_le_bytes());
+    dst[10..14].copy_from_slice(&(BMP_HEADER_SIZE as u32).to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes)
+    dst[14..18].copy_from_slice(&40u32.to_le_bytes());
+    dst[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    dst[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes()); // top-down DIB
+    dst[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+    dst[28..30].copy_from_slice(&24u16.to_le_bytes()); // 24-bit BGR (opaque, zero alpha ambiguity)
+    dst[30..34].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dst[34..38].copy_from_slice(&(pixel_data_len as u32).to_le_bytes());
+    dst[38..42].copy_from_slice(&0i32.to_le_bytes());
+    dst[42..46].copy_from_slice(&0i32.to_le_bytes());
+    dst[46..50].copy_from_slice(&0u32.to_le_bytes());
+    dst[50..54].copy_from_slice(&0u32.to_le_bytes());
+}
+
+/// Crops a rectangular region directly from an in-memory 24-bit top-down BGR BMP buffer.
+/// Returns `(bgr24_bytes, clamped_w, clamped_h, row_stride)`.
+pub fn crop_bmp24_region(
+    bmp: &[u8],
+    full_w: u32,
+    full_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<(Vec<u8>, u32, u32, usize), String> {
+    if bmp.len() < BMP_HEADER_SIZE || full_w == 0 || full_h == 0 {
+        return Err("Invalid capture buffer".to_string());
+    }
+    let sx = x.clamp(0, full_w.saturating_sub(1) as i32) as u32;
+    let sy = y.clamp(0, full_h.saturating_sub(1) as i32) as u32;
+    let cw = w.min(full_w.saturating_sub(sx));
+    let ch = h.min(full_h.saturating_sub(sy));
+    if cw == 0 || ch == 0 {
+        return Err("Selection region is empty".to_string());
+    }
+
+    let src_stride = bmp24_stride(full_w);
+    let expected_min = BMP_HEADER_SIZE + src_stride * (full_h as usize);
+    if bmp.len() < expected_min {
+        return Err("Truncated capture BMP buffer".to_string());
+    }
+
+    let pixels = &bmp[BMP_HEADER_SIZE..];
+    let dst_stride = bmp24_stride(cw);
+    let copy_row_bytes = (cw as usize) * 3;
+    let mut out = vec![0u8; dst_stride * (ch as usize)];
+
+    for row in 0..(ch as usize) {
+        let src_off = ((sy as usize) + row) * src_stride + (sx as usize) * 3;
+        let dst_off = row * dst_stride;
+        out[dst_off..dst_off + copy_row_bytes]
+            .copy_from_slice(&pixels[src_off..src_off + copy_row_bytes]);
+    }
+
+    Ok((out, cw, ch, dst_stride))
+}
+
+/// Crops a rectangular region from the capture BMP and encodes it to fast lossless PNG bytes.
 #[cfg(test)]
-pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut png_bytes = Vec::with_capacity((width * height) as usize / 2);
-    let encoder = PngEncoder::new_with_quality(
-        &mut png_bytes,
-        CompressionType::Fast,
-        FilterType::Sub,
-    );
-    encoder
-        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(|e| format!("PNG encode failed: {e}"))?;
-    Ok(png_bytes)
+pub fn crop_bmp24_to_png(
+    bmp: &[u8],
+    full_w: u32,
+    full_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, String> {
+    let (bgr, cw, ch, stride) = crop_bmp24_region(bmp, full_w, full_h, x, y, w, h)?;
+    let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
+    for row in 0..(ch as usize) {
+        let src_row = &bgr[row * stride..row * stride + (cw as usize) * 3];
+        let dst_row = &mut rgb[row * (cw as usize) * 3..(row + 1) * (cw as usize) * 3];
+        for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+        }
+    }
+    encode_rgb24_to_png(&rgb, cw, ch)
+}
+
+pub fn get_virtual_screen_bounds() -> Option<(i32, i32, u32, u32)> {
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if w > 0 && h > 0 {
+            Some((x, y, w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 pub fn capture_virtual_screen(mode: String) -> Result<CaptureSession, String> {
@@ -85,6 +187,8 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
         let hbm = CreateCompatibleBitmap(hdc_screen, width, height);
         let old_obj = SelectObject(hdc_mem, hbm);
 
+        // Use pure SRCCOPY (without CAPTUREBLT): on Windows 10/11 DWM already composites all
+        // desktop layers into the screen DC, while CAPTUREBLT causes DWM stalls and cursor flicker.
         let blt_ok = BitBlt(
             hdc_mem,
             0,
@@ -94,18 +198,20 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
             hdc_screen,
             origin_x,
             origin_y,
-            SRCCOPY | CAPTUREBLT,
+            SRCCOPY,
         );
 
+        let stride = bmp24_stride(w);
+        let pixel_data_len = stride * (h as usize);
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
                 biHeight: -height, // top-down DIB
                 biPlanes: 1,
-                biBitCount: 32,
+                biBitCount: 24, // 24-bit BGR: 25% smaller, zero Rust pixel-swap loop, guaranteed opaque
                 biCompression: BI_RGB.0,
-                biSizeImage: 0,
+                biSizeImage: pixel_data_len as u32,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
                 biClrUsed: 0,
@@ -114,13 +220,18 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
             bmiColors: [Default::default(); 1],
         };
 
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut bmp = Vec::with_capacity(BMP_HEADER_SIZE + pixel_data_len);
+        // SAFETY: header bytes are initialized immediately below and GetDIBits writes all pixel bytes.
+        bmp.resize(BMP_HEADER_SIZE, 0);
+        write_bmp24_header(&mut bmp, w, h, pixel_data_len);
+        bmp.set_len(BMP_HEADER_SIZE + pixel_data_len);
+
         let lines = GetDIBits(
             hdc_mem,
             hbm,
             0,
             h,
-            Some(rgba.as_mut_ptr() as *mut _),
+            Some(bmp.as_mut_ptr().add(BMP_HEADER_SIZE) as *mut _),
             &mut bmi,
             DIB_RGB_COLORS,
         );
@@ -132,12 +243,6 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
 
         if blt_ok.is_err() || lines == 0 {
             return Err("Win32 screen BitBlt/GetDIBits failed".to_string());
-        }
-
-        // Convert BGRA -> RGBA with opaque alpha (zero PNG encoding overhead for instant overlay)
-        for px in rgba.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
         }
 
         let monitors = enumerate_monitors(origin_x, origin_y);
@@ -160,7 +265,7 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
                 monitors,
                 windows,
             },
-            rgba_bytes: rgba,
+            bmp_bytes: bmp,
         })
     }
 }

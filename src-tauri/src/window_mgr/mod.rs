@@ -1,18 +1,27 @@
-use crate::capture::capture_virtual_screen;
-use crate::state::{AppState, PinData};
+use crate::capture::{capture_virtual_screen, get_virtual_screen_bounds};
+use crate::state::{AppState, PinData, PinMeta};
 use std::sync::atomic::Ordering;
+#[cfg(not(windows))]
+use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use uuid::Uuid;
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT, RECT},
+    Graphics::{
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND,
+        },
+        Gdi::ClientToScreen,
+    },
     UI::WindowsAndMessaging::{
-        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW,
+        GetClientRect, GetWindowRect, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     },
 };
 
@@ -24,6 +33,249 @@ impl Drop for CapturingGuard {
     fn drop(&mut self) {
         let state = self.app.state::<AppState>();
         state.capturing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Disables Windows 11 DWM open/close animations (eliminating ~180ms fade/zoom lag)
+/// and optionally disables rounded corners (for full-screen capture overlay).
+#[cfg(windows)]
+fn configure_instant_window(win: &WebviewWindow, disable_rounded_corners: bool) {
+    if let Ok(raw_hwnd) = win.hwnd() {
+        unsafe {
+            let hwnd = HWND(raw_hwnd.0);
+            let disable_anim: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_anim as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if disable_rounded_corners {
+                let no_round: u32 = DWMWCP_DONOTROUND.0 as u32;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &no_round as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_instant_window(_win: &WebviewWindow, _disable_rounded_corners: bool) {}
+
+/// Computes outer window coordinates so the window's *client area* (actual WebView content)
+/// aligns 1:1 with exact physical screen coordinates `(x, y, w, h)` even when Windows adds
+/// invisible shadow/frame borders around frameless `.shadow(true)` windows.
+#[cfg(windows)]
+unsafe fn client_to_outer_rect(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) -> (i32, i32, i32, i32) {
+    let mut win_rect = RECT::default();
+    let mut cli_rect = RECT::default();
+    let mut cli_origin = POINT { x: 0, y: 0 };
+    if GetWindowRect(hwnd, &mut win_rect).is_ok()
+        && GetClientRect(hwnd, &mut cli_rect).is_ok()
+        && ClientToScreen(hwnd, &mut cli_origin).as_bool()
+    {
+        let outer_w = win_rect.right - win_rect.left;
+        let outer_h = win_rect.bottom - win_rect.top;
+        let cli_w = cli_rect.right - cli_rect.left;
+        let cli_h = cli_rect.bottom - cli_rect.top;
+        if outer_w > 0 && outer_h > 0 && cli_w > 0 && cli_h > 0 {
+            let inset_l = cli_origin.x - win_rect.left;
+            let inset_t = cli_origin.y - win_rect.top;
+            let extra_w = (outer_w - cli_w).max(0);
+            let extra_h = (outer_h - cli_h).max(0);
+            return (
+                x - inset_l,
+                y - inset_t,
+                (w as i32) + extra_w,
+                (h as i32) + extra_h,
+            );
+        }
+    }
+    (x, y, w as i32, h as i32)
+}
+
+/// Moves and sizes a hidden window atomically in physical screen pixels on the main UI thread.
+/// Calling SetWindowPos twice handles cross-monitor DPI changes where Windows sends WM_DPICHANGED.
+fn set_window_physical_bounds_hidden(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    #[cfg(windows)]
+    {
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = win_clone.hwnd() {
+                unsafe {
+                    let hwnd = HWND(raw_hwnd.0);
+                    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+                    let (ox, oy, ow, oh) = client_to_outer_rect(hwnd, x, y, w, h);
+                    let _ = SetWindowPos(hwnd, HWND::default(), ox, oy, ow, oh, flags);
+                    let (ox2, oy2, ow2, oh2) = client_to_outer_rect(hwnd, x, y, w, h);
+                    let _ = SetWindowPos(hwnd, HWND::default(), ox2, oy2, ow2, oh2, flags);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+}
+
+/// Shows a window atomically at exact physical client coordinates on top and forces reliable keyboard focus.
+/// IMPORTANT: Always calls `win.show()` so Tauri/tao's internal `WindowFlags::VISIBLE` and
+/// WebView2's `ICoreWebView2Controller::IsVisible` stay synchronized (otherwise `win.hide()` and
+/// `win.set_focus()` become no-ops in tao!).
+fn activate_window_topmost(app: &AppHandle, win: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
+    // 1. Sync Tauri/tao/WebView2 visibility & z-order flags
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+
+    // 2. Enforce exact physical client bounds on the main UI thread (in FIFO order right after win.show())
+    #[cfg(windows)]
+    {
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = win_clone.hwnd() {
+                unsafe {
+                    let hwnd = HWND(raw_hwnd.0);
+                    let (ox, oy, ow, oh) = client_to_outer_rect(hwnd, x, y, w, h);
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, ow, oh, SWP_SHOWWINDOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+
+    // 3. Activate keyboard focus on BOTH outer HWND and inner WebView2 controller (MoveFocus)
+    let _ = win.set_focus();
+    let wv: &tauri::Webview = win.as_ref();
+    let _ = wv.set_focus();
+}
+
+/// Pre-configures the hidden capture window at startup (DWM instant mode + virtual screen sizing)
+/// and asynchronously warms up one standby pin WebView2 window for zero-latency pinning.
+pub fn prewarm_windows(app: &AppHandle) {
+    if let Some(cap_win) = app.get_webview_window("capture") {
+        configure_instant_window(&cap_win, true);
+        if let Some((x, y, w, h)) = get_virtual_screen_bounds() {
+            set_window_physical_bounds_hidden(app, &cap_win, x, y, w, h);
+            let state = app.state::<AppState>();
+            *state.capture_bounds.write() = Some((x, y, w, h));
+        }
+    }
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Short delay so the initial settings window renders without contention
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        ensure_standby_pin(&app_clone);
+    });
+}
+
+fn attach_pin_window_handlers(app: &AppHandle, win: &WebviewWindow, label: String) {
+    let app_destroy = app.clone();
+    let label_destroy = label.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event {
+            let state = app_destroy.state::<AppState>();
+            state
+                .pins
+                .write()
+                .retain(|_, p| p.window_label != label_destroy);
+            let mut standby = state.standby_pin_label.write();
+            if standby.as_deref() == Some(label_destroy.as_str()) {
+                *standby = None;
+                state.standby_pin_ready.store(false, Ordering::SeqCst);
+            }
+        }
+    });
+
+    // Forward native pin context menu selections strictly to this pin window
+    let app_menu = app.clone();
+    win.on_menu_event(move |_w, event| {
+        let _ = app_menu.emit_to(&label, "pin:menu-action", event.id().as_ref());
+    });
+}
+
+/// Ensures one pre-warmed hidden pin WebView2 window is ready in the pool.
+/// Must be called off the main UI thread (e.g. from async runtime / Tauri async command).
+pub fn ensure_standby_pin(app: &AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        let standby = state.standby_pin_label.read();
+        if let Some(existing) = standby.as_deref() {
+            if app.get_webview_window(existing).is_some() {
+                return;
+            }
+        }
+    }
+
+    let label = format!("pin-pool-{}", Uuid::new_v4());
+    let url = WebviewUrl::App("index.html?view=pin&standby=1".into());
+
+    // Reserve slot before building to avoid concurrent duplicate standby spawns
+    {
+        let state = app.state::<AppState>();
+        let mut standby = state.standby_pin_label.write();
+        if let Some(existing) = standby.as_deref() {
+            if app.get_webview_window(existing).is_some() {
+                return;
+            }
+        }
+        *standby = Some(label.clone());
+        state.standby_pin_ready.store(false, Ordering::SeqCst);
+    }
+
+    match WebviewWindowBuilder::new(app, &label, url)
+        .title("PinTrans Pin")
+        .inner_size(320.0, 200.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(true)
+        .focused(false)
+        .visible(false)
+        .build()
+    {
+        Ok(win) => {
+            configure_instant_window(&win, false);
+            attach_pin_window_handlers(app, &win, label);
+        }
+        Err(err) => {
+            eprintln!("[PinTrans] Failed to prewarm standby pin window: {err}");
+            let state = app.state::<AppState>();
+            let mut standby = state.standby_pin_label.write();
+            if standby.as_deref() == Some(label.as_str()) {
+                *standby = None;
+            }
+        }
+    }
+}
+
+pub fn mark_standby_pin_ready(app: &AppHandle, label: &str) {
+    let state = app.state::<AppState>();
+    let standby = state.standby_pin_label.read();
+    if standby.as_deref() == Some(label) {
+        state.standby_pin_ready.store(true, Ordering::SeqCst);
     }
 }
 
@@ -64,7 +316,7 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
 
     if was_visible {
         // Brief async yield to ensure DWM has hidden our overlay before capturing desktop
-        tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(18)).await;
     }
 
     let session = tokio::task::spawn_blocking(move || capture_virtual_screen(mode))
@@ -73,22 +325,37 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
 
     let meta = session.meta.clone();
     let session_id = meta.session_id.clone();
+    let new_bounds = (meta.origin_x, meta.origin_y, meta.width, meta.height);
 
-    {
+    let bounds_changed = {
         let state = app.state::<AppState>();
-        let mut guard = state.capture.write();
-        *guard = Some(session);
-    }
+        {
+            let mut guard = state.capture.write();
+            *guard = Some(session);
+        }
+        let mut prev = state.capture_bounds.write();
+        let changed = *prev != Some(new_bounds);
+        *prev = Some(new_bounds);
+        changed
+    };
 
     if let Some(cap_win) = app.get_webview_window("capture") {
-        let _ = cap_win.set_position(PhysicalPosition::new(meta.origin_x, meta.origin_y));
-        let _ = cap_win.set_size(PhysicalSize::new(meta.width, meta.height));
+        if bounds_changed {
+            set_window_physical_bounds_hidden(
+                app,
+                &cap_win,
+                meta.origin_x,
+                meta.origin_y,
+                meta.width,
+                meta.height,
+            );
+        }
         let _ = app.emit_to("capture", "capture:ready", &meta);
 
-        // Safety watchdog: if frontend fails to ack within 400ms, show the overlay anyway so capture never hangs invisibly
+        // Safety watchdog: if frontend fails to ack within 250ms, show the overlay anyway
         let app_fallback = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             let still_same = {
                 let state = app_fallback.state::<AppState>();
                 let guard = state.capture.read();
@@ -103,7 +370,7 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
                     .and_then(|w| w.is_visible().ok())
                     .unwrap_or(false);
                 if !is_vis {
-                    show_capture_window(&app_fallback);
+                    show_capture_window(&app_fallback, Some(&session_id));
                 }
             }
         });
@@ -114,59 +381,61 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
     Ok(())
 }
 
-pub fn show_capture_window(app: &AppHandle) {
+pub fn show_capture_window(app: &AppHandle, expected_session_id: Option<&str>) {
     let bounds = {
         let state = app.state::<AppState>();
         let guard = state.capture.read();
-        guard
-            .as_ref()
-            .map(|s| (s.meta.origin_x, s.meta.origin_y, s.meta.width, s.meta.height))
-    };
-
-    let Some((origin_x, origin_y, width, height)) = bounds else {
-        return;
-    };
-
-    if let Some(cap_win) = app.get_webview_window("capture") {
-        let _ = cap_win.set_position(PhysicalPosition::new(origin_x, origin_y));
-        let _ = cap_win.set_size(PhysicalSize::new(width, height));
-        let _ = cap_win.show();
-        let _ = cap_win.set_always_on_top(true);
-
-        #[cfg(windows)]
-        if let Ok(raw_hwnd) = cap_win.hwnd() {
-            unsafe {
-                let hwnd = HWND(raw_hwnd.0);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    origin_x,
-                    origin_y,
-                    width as i32,
-                    height as i32,
-                    SWP_SHOWWINDOW,
-                );
-                let _ = SetForegroundWindow(hwnd);
+        let Some(session) = guard.as_ref() else {
+            return;
+        };
+        if let Some(expected) = expected_session_id {
+            if session.meta.session_id != expected {
+                return;
             }
         }
+        (
+            session.meta.origin_x,
+            session.meta.origin_y,
+            session.meta.width,
+            session.meta.height,
+        )
+    };
 
-        let _ = cap_win.set_focus();
+    let (origin_x, origin_y, width, height) = bounds;
+
+    if let Some(cap_win) = app.get_webview_window("capture") {
+        activate_window_topmost(app, &cap_win, origin_x, origin_y, width, height);
     }
 }
 
 pub fn dismiss_capture(app: &AppHandle) {
+    // Clear capture session first so no pending ack/watchdog can re-show the overlay
     {
         let state = app.state::<AppState>();
         let mut guard = state.capture.write();
         *guard = None;
     }
+
     if let Some(cap_win) = app.get_webview_window("capture") {
         let _ = cap_win.hide();
+        #[cfg(windows)]
+        {
+            let win_clone = cap_win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(raw_hwnd) = win_clone.hwnd() {
+                    unsafe {
+                        let _ = ShowWindow(HWND(raw_hwnd.0), SW_HIDE);
+                    }
+                }
+            });
+        }
         let _ = app.emit_to("capture", "capture:clear", ());
     }
 }
 
-/// Must be called from an async Tauri command (worker thread), NEVER synchronously from the main UI thread on Windows.
+/// Creates or claims a pre-warmed pin window and presents it seamlessly on top of the capture
+/// selection before dismissing the capture overlay (zero blink, zero cold-boot stutter).
+/// Must be called from an async Tauri command (worker thread), NEVER synchronously from the main UI thread.
 pub fn create_pin_window(
     app: &AppHandle,
     original_png: Vec<u8>,
@@ -177,9 +446,7 @@ pub fn create_pin_window(
     phys_h: u32,
 ) -> Result<String, String> {
     let pin_id = Uuid::new_v4().to_string();
-    let label = format!("pin-{pin_id}");
 
-    // Resolve monitor DPI scale factor before dismissing capture session
     let scale = {
         let state = app.state::<AppState>();
         let guard = state.capture.read();
@@ -204,13 +471,55 @@ pub fn create_pin_window(
             .max(1.0)
     };
 
-    // Hide capture overlay immediately so the new always-on-top pin appears cleanly above desktop
-    dismiss_capture(app);
+    let clamped_phys_w = phys_w.clamp(32, 3200);
+    let clamped_phys_h = phys_h.clamp(24, 2000);
+    let has_translated = translated_png.is_some();
 
-    let clamped_phys_w = phys_w.clamp(80, 3200);
-    let clamped_phys_h = phys_h.clamp(60, 2000);
-    let logical_w = (clamped_phys_w as f64 / scale).clamp(80.0, 1800.0);
-    let logical_h = (clamped_phys_h as f64 / scale).clamp(60.0, 1200.0);
+    // Try claiming our pre-warmed standby pin window for instant (<15ms) presentation
+    let claimed_standby: Option<(String, WebviewWindow)> = {
+        let state = app.state::<AppState>();
+        if state.standby_pin_ready.load(Ordering::SeqCst) {
+            let mut standby = state.standby_pin_label.write();
+            if let Some(lbl) = standby.take() {
+                state.standby_pin_ready.store(false, Ordering::SeqCst);
+                if let Some(w) = app.get_webview_window(&lbl) {
+                    Some((lbl, w))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let (window_label, win, used_standby) = if let Some((lbl, w)) = claimed_standby {
+        (lbl, w, true)
+    } else {
+        let lbl = format!("pin-{pin_id}");
+        let logical_w = (clamped_phys_w as f64 / scale).clamp(32.0, 1800.0);
+        let logical_h = (clamped_phys_h as f64 / scale).clamp(24.0, 1200.0);
+        let url = WebviewUrl::App(format!("index.html?view=pin&id={pin_id}").into());
+
+        let w = WebviewWindowBuilder::new(app, &lbl, url)
+            .title("PinTrans Pin")
+            .inner_size(logical_w, logical_h)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(true)
+            .visible(false)
+            .build()
+            .map_err(|e| format!("Failed to create pin window: {e}"))?;
+
+        configure_instant_window(&w, false);
+        attach_pin_window_handlers(app, &w, lbl.clone());
+        (lbl, w, false)
+    };
 
     {
         let state = app.state::<AppState>();
@@ -218,55 +527,104 @@ pub fn create_pin_window(
             pin_id.clone(),
             PinData {
                 id: pin_id.clone(),
+                window_label: window_label.clone(),
+                phys_x,
+                phys_y,
                 width: clamped_phys_w,
                 height: clamped_phys_h,
                 original_png,
                 translated_png,
+                presented: false,
+                pending_dismiss_capture: true,
             },
         );
     }
 
-    let url = WebviewUrl::App(format!("index.html?view=pin&id={pin_id}").into());
+    // Position and size the hidden pin window accurately before the frontend decodes the image
+    set_window_physical_bounds_hidden(app, &win, phys_x, phys_y, clamped_phys_w, clamped_phys_h);
 
-    let win = WebviewWindowBuilder::new(app, &label, url)
-        .title("PinTrans Pin")
-        .inner_size(logical_w, logical_h)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .shadow(true)
-        .visible(false)
-        .build()
-        .map_err(|e| {
-            let state = app.state::<AppState>();
-            state.pins.write().remove(&pin_id);
-            format!("Failed to create pin window: {e}")
-        })?;
+    if used_standby {
+        let meta = PinMeta {
+            id: pin_id.clone(),
+            width: clamped_phys_w,
+            height: clamped_phys_h,
+            has_translated,
+        };
+        let _ = app.emit_to(&window_label, "pin:init", &meta);
+    }
 
-    let _ = win.set_position(PhysicalPosition::new(phys_x, phys_y));
-    let _ = win.set_size(PhysicalSize::new(clamped_phys_w, clamped_phys_h));
-    let _ = win.show();
-    let _ = win.set_focus();
-
-    let app_clone = app.clone();
-    let pin_id_clone = pin_id.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::Destroyed = event {
-            let state = app_clone.state::<AppState>();
-            state.pins.write().remove(&pin_id_clone);
-        }
-    });
-
-    // Forward native pin context menu selections strictly to the target pin window (never broadcast)
-    let pin_label = label.clone();
-    let app_menu = app.clone();
-    win.on_menu_event(move |_w, event| {
-        let _ = app_menu.emit_to(&pin_label, "pin:menu-action", event.id().as_ref());
+    // Safety watchdog: ensure the pin is always shown and capture overlay dismissed even if decode ack stalls
+    let app_fallback = app.clone();
+    let pin_id_fallback = pin_id.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(380)).await;
+        present_pin_window(&app_fallback, &pin_id_fallback);
     });
 
     Ok(pin_id)
+}
+
+/// Shows the pin window on top at exact selection coordinates, then dismisses the capture overlay
+/// underneath for a 100% blink-free handoff, and replenishes the standby pin pool.
+pub fn present_pin_window(app: &AppHandle, pin_id: &str) {
+    let info = {
+        let state = app.state::<AppState>();
+        let mut pins = state.pins.write();
+        let Some(pin) = pins.get_mut(pin_id) else {
+            return;
+        };
+        if pin.presented {
+            return;
+        }
+        pin.presented = true;
+        let should_dismiss = pin.pending_dismiss_capture;
+        pin.pending_dismiss_capture = false;
+        (
+            pin.window_label.clone(),
+            pin.phys_x,
+            pin.phys_y,
+            pin.width,
+            pin.height,
+            should_dismiss,
+        )
+    };
+
+    let (window_label, phys_x, phys_y, width, height, should_dismiss) = info;
+
+    let presented_win = app.get_webview_window(&window_label);
+    if let Some(ref win) = presented_win {
+        activate_window_topmost(app, win, phys_x, phys_y, width, height);
+    }
+
+    if should_dismiss {
+        dismiss_capture(app);
+    }
+
+    // Re-assert keyboard focus onto BOTH outer HWND and inner WebView2 DOM AFTER capture overlay
+    // hides so immediate Esc / Ctrl+C / Tab shortcuts always go straight to the pin window.
+    if let Some(win) = presented_win {
+        let _ = win.set_focus();
+        #[cfg(windows)]
+        {
+            let win_focus = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(raw_hwnd) = win_focus.hwnd() {
+                    unsafe {
+                        let _ = SetForegroundWindow(HWND(raw_hwnd.0));
+                    }
+                }
+            });
+        }
+        let wv: &tauri::Webview = win.as_ref();
+        let _ = wv.set_focus();
+    }
+
+    // Asynchronously warm up the next standby pin window after presentation completes
+    let app_pool = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        ensure_standby_pin(&app_pool);
+    });
 }
 
 /// Shows an unclipped native Windows 11 popup menu anchored cleanly outside small pin bounds.
@@ -276,7 +634,16 @@ pub fn show_pin_context_menu(
     has_translated: bool,
     lang: &str,
 ) -> Result<(), String> {
-    let label = format!("pin-{id}");
+    let label = {
+        let state = app.state::<AppState>();
+        let lbl = state
+            .pins
+            .read()
+            .get(id)
+            .map(|p| p.window_label.clone())
+            .unwrap_or_else(|| format!("pin-{id}"));
+        lbl
+    };
     let win = app
         .get_webview_window(&label)
         .ok_or_else(|| "Pin window not found".to_string())?;
@@ -399,10 +766,17 @@ pub fn show_pin_context_menu(
 }
 
 pub fn close_pin_window(app: &AppHandle, id: &str) {
-    let state = app.state::<AppState>();
-    state.pins.write().remove(id);
+    let label = {
+        let state = app.state::<AppState>();
+        let lbl = state
+            .pins
+            .write()
+            .remove(id)
+            .map(|p| p.window_label)
+            .unwrap_or_else(|| format!("pin-{id}"));
+        lbl
+    };
 
-    let label = format!("pin-{id}");
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.destroy();
     }

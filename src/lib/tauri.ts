@@ -35,9 +35,32 @@ export async function dismissCapture(): Promise<void> {
   await invoke("dismiss_capture");
 }
 
-export async function notifyCaptureReady(): Promise<void> {
+export async function notifyCaptureReady(sessionId?: string): Promise<void> {
   if (!isTauri()) return;
-  await invoke("capture_frame_ready");
+  await invoke("capture_frame_ready", { sessionId: sessionId ?? null });
+}
+
+export async function notifyPinStandbyReady(label: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("pin_standby_ready", { label });
+}
+
+export async function notifyPinFrameReady(id: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("pin_frame_ready", { id });
+}
+
+export function getCaptureImageUrl(sessionId: string): string {
+  return `http://pintrans.localhost/capture/${encodeURIComponent(sessionId)}.bmp`;
+}
+
+export function getPinImageUrl(
+  id: string,
+  variant: "original" | "translated" = "original",
+  cacheBust?: number
+): string {
+  const qs = cacheBust ? `?v=${cacheBust}` : "";
+  return `http://pintrans.localhost/pin/${encodeURIComponent(id)}/${variant}.png${qs}`;
 }
 
 export async function showPinContextMenu(
@@ -96,9 +119,58 @@ export async function closePin(id: string): Promise<void> {
   await invoke("close_pin", { id });
 }
 
+export async function createPinFromCapture(rect: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<string> {
+  return invoke<string>("create_pin_from_capture", {
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  });
+}
+
+export async function copyCaptureRegion(rect: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("copy_capture_region", {
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  });
+}
+
+export async function saveCaptureRegion(
+  path: string,
+  rect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("save_capture_region", {
+    path,
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  });
+}
+
 export async function copyImageToClipboard(pngBytes: Uint8Array): Promise<void> {
   if (!isTauri()) return;
-  await invoke("copy_image_clipboard", { pngBase64: uint8ToBase64(pngBytes) });
+  // Pass raw binary bytes directly via Tauri v2 InvokeBody::Raw (zero Base64 overhead)
+  await invoke("copy_image_clipboard_raw", pngBytes);
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {

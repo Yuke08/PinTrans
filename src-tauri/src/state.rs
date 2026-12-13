@@ -129,13 +129,45 @@ pub struct CaptureMetadata {
 
 pub struct CaptureSession {
     pub meta: CaptureMetadata,
-    pub rgba_bytes: Vec<u8>,
+    /// Complete 24-bit top-down BGR BMP file (54-byte header + pixel data) ready for instant serving.
+    pub bmp_bytes: Vec<u8>,
 }
 
-#[cfg(test)]
 impl CaptureSession {
+    pub fn crop_region_bgr24(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<(Vec<u8>, u32, u32, usize), String> {
+        crate::capture::crop_bmp24_region(
+            &self.bmp_bytes,
+            self.meta.width,
+            self.meta.height,
+            x,
+            y,
+            w,
+            h,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn crop_region_png(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+        crate::capture::crop_bmp24_to_png(
+            &self.bmp_bytes,
+            self.meta.width,
+            self.meta.height,
+            x,
+            y,
+            w,
+            h,
+        )
+    }
+
+    #[cfg(test)]
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
-        crate::capture::encode_rgba_to_png(&self.rgba_bytes, self.meta.width, self.meta.height)
+        self.crop_region_png(0, 0, self.meta.width, self.meta.height)
     }
 }
 
@@ -150,16 +182,24 @@ pub struct PinMeta {
 
 pub struct PinData {
     pub id: String,
+    pub window_label: String,
+    pub phys_x: i32,
+    pub phys_y: i32,
     pub width: u32,
     pub height: u32,
     pub original_png: Vec<u8>,
     pub translated_png: Option<Vec<u8>>,
+    pub presented: bool,
+    pub pending_dismiss_capture: bool,
 }
 
 pub struct AppState {
     pub capture: RwLock<Option<CaptureSession>>,
+    pub capture_bounds: RwLock<Option<(i32, i32, u32, u32)>>,
     pub capturing: AtomicBool,
     pub pins: RwLock<HashMap<String, PinData>>,
+    pub standby_pin_label: RwLock<Option<String>>,
+    pub standby_pin_ready: AtomicBool,
     pub settings: RwLock<AppSettings>,
     pub shortcut_errors: RwLock<HashMap<String, String>>,
     pub ocr: Arc<OcrService>,
@@ -170,8 +210,11 @@ impl AppState {
     pub fn new(resource_dir: PathBuf) -> Self {
         Self {
             capture: RwLock::new(None),
+            capture_bounds: RwLock::new(None),
             capturing: AtomicBool::new(false),
             pins: RwLock::new(HashMap::new()),
+            standby_pin_label: RwLock::new(None),
+            standby_pin_ready: AtomicBool::new(false),
             settings: RwLock::new(AppSettings::load()),
             shortcut_errors: RwLock::new(HashMap::new()),
             ocr: Arc::new(OcrService::new(resource_dir.clone())),

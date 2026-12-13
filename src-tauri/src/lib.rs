@@ -15,7 +15,11 @@ use serde::Serialize;
 use state::{AppSettings, AppState, CaptureMetadata, PinMeta};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::{ipc::Response, AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    http::{header, Response as HttpResponse, StatusCode},
+    ipc::{InvokeBody, Request as IpcRequest, Response},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
 use tauri_plugin_autostart::ManagerExt;
 use translate::InPlaceTranslateResult;
 
@@ -45,8 +49,18 @@ async fn dismiss_capture(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn capture_frame_ready(app: AppHandle) {
-    window_mgr::show_capture_window(&app);
+async fn capture_frame_ready(app: AppHandle, session_id: Option<String>) {
+    window_mgr::show_capture_window(&app, session_id.as_deref());
+}
+
+#[tauri::command]
+async fn pin_standby_ready(app: AppHandle, label: String) {
+    window_mgr::mark_standby_pin_ready(&app, &label);
+}
+
+#[tauri::command]
+async fn pin_frame_ready(app: AppHandle, id: String) {
+    window_mgr::present_pin_window(&app, &id);
 }
 
 #[tauri::command]
@@ -70,7 +84,121 @@ fn get_capture_image(state: State<AppState>) -> Result<Response, String> {
     let session = guard
         .as_ref()
         .ok_or_else(|| "No active capture session".to_string())?;
-    Ok(Response::new(session.rgba_bytes.clone()))
+    Ok(Response::new(session.bmp_bytes.clone()))
+}
+
+/// Fast path: crops directly from the in-memory Win32 capture buffer and creates a pin
+/// without JS canvas.toBlob, Base64 encoding, or large IPC payloads.
+#[tauri::command]
+async fn create_pin_from_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let (origin_x, origin_y, crop_result) = {
+        let guard = state.capture.read();
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "No active capture session".to_string())?;
+        (
+            session.meta.origin_x,
+            session.meta.origin_y,
+            session.crop_region_bgr24(x, y, width, height)?,
+        )
+    };
+
+    let (bgr, cw, ch, stride) = crop_result;
+    let png_bytes = tokio::task::spawn_blocking(move || {
+        let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
+        for row in 0..(ch as usize) {
+            let src_row = &bgr[row * stride..row * stride + (cw as usize) * 3];
+            let dst_row = &mut rgb[row * (cw as usize) * 3..(row + 1) * (cw as usize) * 3];
+            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+            }
+        }
+        system::encode_rgb24_to_png(&rgb, cw, ch)
+    })
+    .await
+    .map_err(|e| format!("Pin crop encode task panicked: {e}"))??;
+
+    window_mgr::create_pin_window(
+        &app,
+        png_bytes,
+        None,
+        origin_x + x,
+        origin_y + y,
+        cw,
+        ch,
+    )
+}
+
+/// Fast path: crops directly from the in-memory Win32 capture buffer and copies CF_DIB + PNG
+/// to the Windows clipboard, then dismisses the capture overlay.
+#[tauri::command]
+async fn copy_capture_region(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let (bgr, cw, ch, stride) = {
+        let guard = state.capture.read();
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "No active capture session".to_string())?;
+        session.crop_region_bgr24(x, y, width, height)?
+    };
+
+    tokio::task::spawn_blocking(move || system::copy_bgr24_region_to_clipboard(&bgr, cw, ch, stride))
+        .await
+        .map_err(|e| format!("Clipboard task panicked: {e}"))??;
+
+    window_mgr::dismiss_capture(&app);
+    Ok(())
+}
+
+/// Fast path: crops directly from the in-memory capture buffer and saves PNG to disk.
+#[tauri::command]
+async fn save_capture_region(
+    state: State<'_, AppState>,
+    path: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let (bgr, cw, ch, stride) = {
+        let guard = state.capture.read();
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "No active capture session".to_string())?;
+        session.crop_region_bgr24(x, y, width, height)?
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
+        for row in 0..(ch as usize) {
+            let src_row = &bgr[row * stride..row * stride + (cw as usize) * 3];
+            let dst_row = &mut rgb[row * (cw as usize) * 3..(row + 1) * (cw as usize) * 3];
+            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+            }
+        }
+        let png = system::encode_rgb24_to_png(&rgb, cw, ch)?;
+        system::save_png_to_file(&path, &png)
+    })
+    .await
+    .map_err(|e| format!("Save task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -152,6 +280,18 @@ async fn close_pin(app: AppHandle, id: String) {
 #[tauri::command]
 async fn copy_image_clipboard(png_base64: String) -> Result<(), String> {
     let png_bytes = decode_b64_bytes(&png_base64)?;
+    tokio::task::spawn_blocking(move || system::copy_png_to_clipboard(&png_bytes))
+        .await
+        .map_err(|e| format!("Clipboard task panicked: {e}"))?
+}
+
+/// Zero-Base64 binary IPC command for copying PNG bytes directly to clipboard.
+#[tauri::command]
+async fn copy_image_clipboard_raw(request: IpcRequest<'_>) -> Result<(), String> {
+    let png_bytes = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        InvokeBody::Json(_) => return Err("Expected raw PNG binary payload".to_string()),
+    };
     tokio::task::spawn_blocking(move || system::copy_png_to_clipboard(&png_bytes))
         .await
         .map_err(|e| format!("Clipboard task panicked: {e}"))?
@@ -367,6 +507,55 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("pintrans", |ctx, request| {
+            let path = request.uri().path();
+            let state = ctx.app_handle().state::<AppState>();
+
+            if let Some(rest) = path.strip_prefix("/capture/") {
+                let req_id = rest.strip_suffix(".bmp").unwrap_or(rest);
+                let guard = state.capture.read();
+                if let Some(session) = guard.as_ref() {
+                    if req_id.is_empty() || session.meta.session_id == req_id {
+                        return HttpResponse::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/bmp")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header(header::CACHE_CONTROL, "private, max-age=3600")
+                            .body(session.bmp_bytes.clone())
+                            .unwrap();
+                    }
+                }
+            } else if let Some(rest) = path.strip_prefix("/pin/") {
+                let mut parts = rest.split('/');
+                if let (Some(pin_id), Some(variant_raw)) = (parts.next(), parts.next()) {
+                    let variant = variant_raw.strip_suffix(".png").unwrap_or(variant_raw);
+                    let pins = state.pins.read();
+                    if let Some(pin) = pins.get(pin_id) {
+                        let bytes = if variant == "translated" {
+                            pin.translated_png
+                                .as_ref()
+                                .unwrap_or(&pin.original_png)
+                                .clone()
+                        } else {
+                            pin.original_png.clone()
+                        };
+                        return HttpResponse::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/png")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header(header::CACHE_CONTROL, "private, max-age=3600")
+                            .body(bytes)
+                            .unwrap();
+                    }
+                }
+            }
+
+            HttpResponse::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Vec::new())
+                .unwrap()
+        })
         .setup(move |app| {
             let resource_dir = app
                 .path()
@@ -379,6 +568,7 @@ pub fn run() {
             let handle = app.handle();
             system::setup_tray(handle)?;
             system::register_shortcuts(handle, &initial_shortcuts);
+            window_mgr::prewarm_windows(handle);
 
             if let Some(settings_win) = app.get_webview_window("settings") {
                 let win_clone = settings_win.clone();
@@ -396,15 +586,21 @@ pub fn run() {
             trigger_capture,
             dismiss_capture,
             capture_frame_ready,
+            pin_standby_ready,
+            pin_frame_ready,
             show_pin_context_menu,
             get_capture_session,
             get_capture_image,
             create_pin,
+            create_pin_from_capture,
+            copy_capture_region,
+            save_capture_region,
             get_pin_meta,
             get_pin_image,
             update_pin_translated_image,
             close_pin,
             copy_image_clipboard,
+            copy_image_clipboard_raw,
             copy_text_clipboard,
             save_image_file,
             run_ocr,
@@ -440,15 +636,25 @@ mod tests {
         assert!(session.meta.width > 0 && session.meta.height > 0);
         assert!(!session.meta.monitors.is_empty());
         assert!(session.meta.primary_scale >= 1.0);
+        assert_eq!(&session.bmp_bytes[..2], b"BM");
         assert_eq!(
-            session.rgba_bytes.len(),
-            (session.meta.width * session.meta.height * 4) as usize
+            session.bmp_bytes.len(),
+            capture::BMP_HEADER_SIZE
+                + capture::bmp24_stride(session.meta.width) * (session.meta.height as usize)
         );
-        let png_bytes = session.encode_png().expect("RGBA->PNG encode must succeed");
+        let png_bytes = session.encode_png().expect("BMP24->PNG encode must succeed");
         assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let decoded = image::load_from_memory(&png_bytes).expect("PNG must decode");
         assert_eq!(decoded.width(), session.meta.width);
         assert_eq!(decoded.height(), session.meta.height);
+
+        // Verify sub-region fast crop
+        let cropped = session
+            .crop_region_png(10, 10, 64, 48)
+            .expect("Sub-region crop should succeed");
+        let crop_dec = image::load_from_memory(&cropped).expect("Cropped PNG must decode");
+        assert_eq!(crop_dec.width(), 64);
+        assert_eq!(crop_dec.height(), 48);
     }
 
     #[test]
@@ -552,5 +758,19 @@ mod tests {
         let got = cb.get_image().expect("read clipboard image");
         assert_eq!(got.width, 16);
         assert_eq!(got.height, 12);
+
+        // Verify repeated multi-threaded clipboard writes never fail with ERROR_CLIPBOARD_NOT_OPEN (1418)
+        for i in 0..5 {
+            let bytes = png_bytes.clone();
+            std::thread::spawn(move || {
+                system::copy_png_to_clipboard(&bytes)
+                    .unwrap_or_else(|e| panic!("worker thread clipboard copy #{i} failed: {e}"));
+            })
+            .join()
+            .expect("worker thread panicked");
+        }
+        let got2 = cb.get_image().expect("read clipboard image after worker threads");
+        assert_eq!(got2.width, 16);
+        assert_eq!(got2.height, 12);
     }
 }

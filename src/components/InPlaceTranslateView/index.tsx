@@ -5,7 +5,7 @@ import type {
   TranslatedParagraph,
   VectorAnnotation,
 } from "@/types";
-import { exportSelectionPng } from "@/components/AnnotationCanvas";
+import { exportSelectionPng, type CaptureImageSource } from "@/components/AnnotationCanvas";
 
 const UI_FONT = `"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif`;
 
@@ -150,7 +150,7 @@ export function drawTranslatedBlocksOnCanvas(
 interface InPlaceTranslateViewProps {
   result: InPlaceTranslateResult;
   visible: boolean;
-  sourceCanvas: HTMLCanvasElement | null;
+  sourceCanvas: CaptureImageSource | null;
   selection: SelectionRect;
   sweepKey: number;
 }
@@ -196,7 +196,7 @@ export const InPlaceTranslateView: React.FC<InPlaceTranslateViewProps> = ({
  * into final PNG bytes for Clipboard Copy, PNG Save, or Dual-Layer Pinning.
  */
 export async function exportTranslatedSelectionPng(
-  sourceCanvas: HTMLCanvasElement,
+  sourceCanvas: CaptureImageSource,
   selection: SelectionRect,
   blocks: TranslatedParagraph[],
   annotations: VectorAnnotation[]

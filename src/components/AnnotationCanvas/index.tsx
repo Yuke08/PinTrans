@@ -1,18 +1,38 @@
 import React, { useMemo } from "react";
 import type { SelectionRect, VectorAnnotation } from "@/types";
 
+export type CaptureImageSource = HTMLImageElement | HTMLCanvasElement;
+
+function getSourceDims(src: CaptureImageSource | null): { w: number; h: number } {
+  if (!src) return { w: 0, h: 0 };
+  if (src instanceof HTMLImageElement) {
+    return { w: src.naturalWidth, h: src.naturalHeight };
+  }
+  return { w: src.width, h: src.height };
+}
+
 interface AnnotationCanvasProps {
   selection: SelectionRect;
   annotations: VectorAnnotation[];
   draft: VectorAnnotation | null;
-  sourceCanvas: HTMLCanvasElement | null;
+  sourceCanvas: CaptureImageSource | null;
+}
+
+let mosaicScratchCanvas: HTMLCanvasElement | null = null;
+function getMosaicScratchContext(w: number, h: number): CanvasRenderingContext2D | null {
+  if (!mosaicScratchCanvas) {
+    mosaicScratchCanvas = document.createElement("canvas");
+  }
+  if (mosaicScratchCanvas.width !== w) mosaicScratchCanvas.width = w;
+  if (mosaicScratchCanvas.height !== h) mosaicScratchCanvas.height = h;
+  return mosaicScratchCanvas.getContext("2d", { willReadFrequently: true });
 }
 
 /**
  * Non-destructive vector annotation layer rendered above the captured region.
  * Never mutates underlying pixels so OCR / Translation always reads raw image data.
  */
-export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
+export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = React.memo(({
   selection,
   annotations,
   draft,
@@ -22,6 +42,21 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
     () => (draft ? [...annotations, draft] : annotations),
     [annotations, draft]
   );
+
+  // Cache sampled mosaic blocks per committed annotation to avoid re-sampling during mousemove
+  const mosaicCache = useMemo(() => {
+    const map = new Map<string, MosaicBlock[]>();
+    for (const item of all) {
+      if (item.type === "mosaic") {
+        const x = item.w < 0 ? item.x + item.w : item.x;
+        const y = item.h < 0 ? item.y + item.h : item.y;
+        const w = Math.abs(item.w);
+        const h = Math.abs(item.h);
+        map.set(item.id, buildMosaicBlocksFast(sourceCanvas, selection, x, y, w, h, item.blockSize));
+      }
+    }
+    return map;
+  }, [all, sourceCanvas, selection]);
 
   return (
     <svg
@@ -78,11 +113,7 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
         }
 
         if (item.type === "mosaic") {
-          const x = item.w < 0 ? item.x + item.w : item.x;
-          const y = item.h < 0 ? item.y + item.h : item.y;
-          const w = Math.abs(item.w);
-          const h = Math.abs(item.h);
-          const blocks = buildMosaicBlocksFast(sourceCanvas, selection, x, y, w, h, item.blockSize);
+          const blocks = mosaicCache.get(item.id) ?? [];
           return (
             <g key={item.id}>
               {blocks.map((b, idx) => (
@@ -113,7 +144,7 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
       })}
     </svg>
   );
-};
+});
 
 interface MosaicBlock {
   x: number;
@@ -124,10 +155,11 @@ interface MosaicBlock {
 }
 
 /**
- * Samples the entire mosaic region in a SINGLE getImageData call for smooth 60fps dragging.
+ * Samples ONLY the mosaic bounding box via a tiny offscreen canvas so the main capture image
+ * stays GPU-accelerated with zero full-screen software readbacks.
  */
 function buildMosaicBlocksFast(
-  sourceCanvas: HTMLCanvasElement | null,
+  source: CaptureImageSource | null,
   selection: SelectionRect,
   x: number,
   y: number,
@@ -138,20 +170,22 @@ function buildMosaicBlocksFast(
   const blocks: MosaicBlock[] = [];
   if (w < 2 || h < 2) return blocks;
   const step = Math.max(8, blockSize);
-  const ctx = sourceCanvas?.getContext("2d", { willReadFrequently: true });
+  const { w: srcW, h: srcH } = getSourceDims(source);
 
   let imgData: ImageData | null = null;
-  let rx = 0;
-  let ry = 0;
   let rw = 0;
   let rh = 0;
 
-  if (ctx && sourceCanvas) {
-    rx = Math.max(0, Math.min(sourceCanvas.width - 1, Math.floor(selection.x + x)));
-    ry = Math.max(0, Math.min(sourceCanvas.height - 1, Math.floor(selection.y + y)));
-    rw = Math.max(1, Math.min(sourceCanvas.width - rx, Math.ceil(w)));
-    rh = Math.max(1, Math.min(sourceCanvas.height - ry, Math.ceil(h)));
-    imgData = ctx.getImageData(rx, ry, rw, rh);
+  if (source && srcW > 0 && srcH > 0) {
+    const rx = Math.max(0, Math.min(srcW - 1, Math.floor(selection.x + x)));
+    const ry = Math.max(0, Math.min(srcH - 1, Math.floor(selection.y + y)));
+    rw = Math.max(1, Math.min(srcW - rx, Math.ceil(w)));
+    rh = Math.max(1, Math.min(srcH - ry, Math.ceil(h)));
+    const scratchCtx = getMosaicScratchContext(rw, rh);
+    if (scratchCtx) {
+      scratchCtx.drawImage(source, rx, ry, rw, rh, 0, 0, rw, rh);
+      imgData = scratchCtx.getImageData(0, 0, rw, rh);
+    }
   }
 
   for (let by = y; by < y + h; by += step) {
@@ -175,7 +209,7 @@ function buildMosaicBlocksFast(
  * Composites raw cropped screenshot pixels + independent vector annotations into final PNG bytes.
  */
 export async function exportSelectionPng(
-  sourceCanvas: HTMLCanvasElement,
+  sourceCanvas: CaptureImageSource,
   selection: SelectionRect,
   annotations: VectorAnnotation[]
 ): Promise<Uint8Array> {

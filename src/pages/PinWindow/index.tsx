@@ -11,8 +11,11 @@ import {
   copyImageToClipboard,
   copyTextToClipboard,
   getPinImageBytes,
+  getPinImageUrl,
   getPinMeta,
   isTauri,
+  notifyPinFrameReady,
+  notifyPinStandbyReady,
   runPinOcr,
   runPinTranslate,
   saveImageToFile,
@@ -25,15 +28,16 @@ export const PinWindow: React.FC = () => {
   const { settings } = useSettingsStore();
   const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
 
-  const pinId = new URLSearchParams(window.location.search).get("id") ?? "";
+  const initialParams = new URLSearchParams(window.location.search);
+  const initialId = initialParams.get("id") ?? "";
+  const isStandbyBoot = initialParams.get("standby") === "1";
 
+  const [pinId, setPinId] = useState<string>(initialId);
   const [meta, setMeta] = useState<PinMeta | null>(null);
   const [origUrl, setOrigUrl] = useState<string>("");
   const [transUrl, setTransUrl] = useState<string>("");
-  const [origBytes, setOrigBytes] = useState<Uint8Array | null>(null);
-  const [transBytes, setTransBytes] = useState<Uint8Array | null>(null);
-
   const [showTranslated, setShowTranslated] = useState(false);
+
   const [zoom, setZoom] = useState(100);
   const [opacity, setOpacity] = useState(100);
   const [hudText, setHudText] = useState<string | null>(null);
@@ -44,9 +48,15 @@ export const PinWindow: React.FC = () => {
   const [trLoading, setTrLoading] = useState(false);
   const [sweepKey, setSweepKey] = useState(0);
 
-  const basePhysSizeRef = useRef<{ w: number; h: number }>({ w: 480, h: 320 });
-  const transUrlRef = useRef<string>("");
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const basePhysSizeRef = useRef<{ w: number; h: number }>({ w: 320, h: 200 });
+  const origBytesRef = useRef<Uint8Array | null>(null);
+  const transBytesRef = useRef<Uint8Array | null>(null);
+  const blobUrlsRef = useRef<string[]>([]);
+  const loadSeqRef = useRef(0);
   const hudTimer = useRef<number | null>(null);
+  const zoomTargetRef = useRef(100);
+  const zoomRunningRef = useRef(false);
 
   const flashHud = useCallback((text: string) => {
     setHudText(text);
@@ -54,65 +64,179 @@ export const PinWindow: React.FC = () => {
     hudTimer.current = window.setTimeout(() => setHudText(null), 1150);
   }, []);
 
-  useEffect(() => {
-    if (!pinId || !isTauri()) return;
-    let disposed = false;
-    let url1 = "";
-    let url2 = "";
+  const revokeBlobUrls = useCallback(() => {
+    for (const u of blobUrlsRef.current) {
+      URL.revokeObjectURL(u);
+    }
+    blobUrlsRef.current = [];
+  }, []);
 
-    (async () => {
+  const decodeOnImgEl = useCallback(async (url: string): Promise<boolean> => {
+    const target = imgRef.current ?? new Image();
+    target.crossOrigin = "anonymous";
+    target.src = url;
+    try {
+      await target.decode();
+      return true;
+    } catch {
+      return target.complete && target.naturalWidth > 0;
+    }
+  }, []);
+
+  const activatePin = useCallback(
+    async (m: PinMeta) => {
+      const seq = ++loadSeqRef.current;
+      revokeBlobUrls();
+      origBytesRef.current = null;
+      transBytesRef.current = null;
+      zoomTargetRef.current = 100;
+
+      setPinId(m.id);
+      setMeta(m);
+      setZoom(100);
+      setOpacity(100);
+      setOcrResult(null);
+      setSelectedOcrIds(new Set());
+      setTrLoading(false);
+      setMenuPos(null);
+      basePhysSizeRef.current = {
+        w: Math.max(32, m.width),
+        h: Math.max(24, m.height),
+      };
+
+      const wantTranslated = m.hasTranslated;
+      const primaryOrigUrl = getPinImageUrl(m.id, "original");
+      const primaryTransUrl = wantTranslated ? getPinImageUrl(m.id, "translated") : "";
+      const initialActiveUrl = wantTranslated ? primaryTransUrl : primaryOrigUrl;
+
       try {
-        const m = await getPinMeta(pinId);
-        if (disposed) return;
-        setMeta(m);
-        basePhysSizeRef.current = {
-          w: Math.max(80, m.width),
-          h: Math.max(60, m.height),
-        };
+        const ok = await decodeOnImgEl(initialActiveUrl);
+        if (seq !== loadSeqRef.current) return;
 
-        const bytes = await getPinImageBytes(pinId, "original");
-        if (disposed) return;
-        setOrigBytes(bytes);
-        url1 = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" }));
-        setOrigUrl(url1);
-
-        if (m.hasTranslated) {
-          const tBytes = await getPinImageBytes(pinId, "translated");
-          if (disposed) return;
-          setTransBytes(tBytes);
-          url2 = URL.createObjectURL(
-            new Blob([tBytes.buffer as ArrayBuffer], { type: "image/png" })
+        if (ok) {
+          setOrigUrl(primaryOrigUrl);
+          setTransUrl(primaryTransUrl);
+          setShowTranslated(wantTranslated);
+        } else {
+          // Fallback to IPC bytes if custom URI scheme failed
+          const bytes = await getPinImageBytes(m.id, "original");
+          if (seq !== loadSeqRef.current) return;
+          origBytesRef.current = bytes;
+          const u1 = URL.createObjectURL(
+            new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" })
           );
-          transUrlRef.current = url2;
-          setTransUrl(url2);
-          setShowTranslated(true);
+          blobUrlsRef.current.push(u1);
+          let u2 = "";
+          if (wantTranslated) {
+            const tb = await getPinImageBytes(m.id, "translated");
+            if (seq !== loadSeqRef.current) return;
+            transBytesRef.current = tb;
+            u2 = URL.createObjectURL(new Blob([tb.buffer as ArrayBuffer], { type: "image/png" }));
+            blobUrlsRef.current.push(u2);
+          }
+          await decodeOnImgEl(wantTranslated ? u2 : u1);
+          if (seq !== loadSeqRef.current) return;
+          setOrigUrl(u1);
+          setTransUrl(u2);
+          setShowTranslated(wantTranslated);
+        }
+
+        // Wait one macrotask so React commits state before presenting the native window
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (seq === loadSeqRef.current) {
+          await notifyPinFrameReady(m.id);
         }
       } catch (err) {
-        if (!disposed) {
+        if (seq === loadSeqRef.current) {
           flashHud(`Load failed: ${String(err)}`);
+          await notifyPinFrameReady(m.id);
+        }
+      }
+    },
+    [decodeOnImgEl, flashHud, revokeBlobUrls]
+  );
+
+  // Initialize either as a pre-warmed standby pin (listening for pin:init) or direct cold-start pin
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenInit: (() => void) | undefined;
+    const win = getCurrentWindow();
+
+    (async () => {
+      const fn = await win.listen<PinMeta>("pin:init", (event) => {
+        if (!disposed) {
+          void activatePin(event.payload);
+        }
+      });
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlistenInit = fn;
+
+      if (isStandbyBoot && !initialId) {
+        await notifyPinStandbyReady(win.label);
+      } else if (initialId) {
+        try {
+          const m = await getPinMeta(initialId);
+          if (!disposed) {
+            await activatePin(m);
+          }
+        } catch (err) {
+          if (!disposed) {
+            flashHud(`Load failed: ${String(err)}`);
+            await notifyPinFrameReady(initialId);
+          }
         }
       }
     })();
 
     return () => {
       disposed = true;
-      if (url1) URL.revokeObjectURL(url1);
-      if (url2) URL.revokeObjectURL(url2);
-      if (transUrlRef.current && transUrlRef.current !== url2) {
-        URL.revokeObjectURL(transUrlRef.current);
-      }
+      unlistenInit?.();
+      revokeBlobUrls();
     };
-  }, [pinId, flashHud]);
+  }, [initialId, isStandbyBoot, activatePin, flashHud, revokeBlobUrls]);
 
+  const ensureBytes = useCallback(
+    async (variant: "original" | "translated"): Promise<Uint8Array | null> => {
+      if (!pinId) return null;
+      if (variant === "translated") {
+        if (!transBytesRef.current) {
+          transBytesRef.current = await getPinImageBytes(pinId, "translated");
+        }
+        return transBytesRef.current;
+      }
+      if (!origBytesRef.current) {
+        origBytesRef.current = await getPinImageBytes(pinId, "original");
+      }
+      return origBytesRef.current;
+    },
+    [pinId]
+  );
+
+  // Coalesced smooth window zoom (prevents concurrent setSize races during fast wheel scrolling)
   const applyZoom = useCallback(
     async (nextZoom: number) => {
       const clamped = Math.max(30, Math.min(300, nextZoom));
+      zoomTargetRef.current = clamped;
       setZoom(clamped);
       flashHud(`${clamped}%`);
-      if (isTauri()) {
-        const w = Math.max(80, Math.round((basePhysSizeRef.current.w * clamped) / 100));
-        const h = Math.max(60, Math.round((basePhysSizeRef.current.h * clamped) / 100));
-        await getCurrentWindow().setSize(new PhysicalSize(w, h));
+      if (!isTauri() || zoomRunningRef.current) return;
+
+      zoomRunningRef.current = true;
+      try {
+        const win = getCurrentWindow();
+        let applied = -1;
+        while (applied !== zoomTargetRef.current) {
+          applied = zoomTargetRef.current;
+          const w = Math.max(32, Math.round((basePhysSizeRef.current.w * applied) / 100));
+          const h = Math.max(24, Math.round((basePhysSizeRef.current.h * applied) / 100));
+          await win.setSize(new PhysicalSize(w, h));
+        }
+      } finally {
+        zoomRunningRef.current = false;
       }
     },
     [flashHud]
@@ -122,9 +246,11 @@ export const PinWindow: React.FC = () => {
     (nextOp: number) => {
       const clamped = Math.max(25, Math.min(100, nextOp));
       setOpacity(clamped);
-      flashHud(`Opacity ${clamped}%`);
+      flashHud(
+        settings.language === "zh-CN" ? `透明度 ${clamped}%` : `Opacity ${clamped}%`
+      );
     },
-    [flashHud]
+    [flashHud, settings.language]
   );
 
   const handleClose = useCallback(async () => {
@@ -136,9 +262,9 @@ export const PinWindow: React.FC = () => {
   }, [pinId]);
 
   const handleCopy = useCallback(async () => {
-    const bytes = showTranslated && transBytes ? transBytes : origBytes;
-    if (!bytes) return;
     try {
+      const bytes = await ensureBytes(showTranslated && meta?.hasTranslated ? "translated" : "original");
+      if (!bytes) return;
       await copyImageToClipboard(bytes);
       flashHud(t("pinCopied"));
     } catch (err) {
@@ -146,13 +272,13 @@ export const PinWindow: React.FC = () => {
     } finally {
       setMenuPos(null);
     }
-  }, [showTranslated, transBytes, origBytes, flashHud, t]);
+  }, [showTranslated, meta?.hasTranslated, ensureBytes, flashHud, t]);
 
   const handleSave = useCallback(async () => {
-    const bytes = showTranslated && transBytes ? transBytes : origBytes;
-    if (!bytes) return;
     setMenuPos(null);
     try {
+      const bytes = await ensureBytes(showTranslated && meta?.hasTranslated ? "translated" : "original");
+      if (!bytes) return;
       if (isTauri()) {
         await getCurrentWindow().setAlwaysOnTop(false);
       }
@@ -170,7 +296,7 @@ export const PinWindow: React.FC = () => {
         void getCurrentWindow().setAlwaysOnTop(true);
       }
     }
-  }, [showTranslated, transBytes, origBytes, flashHud, t]);
+  }, [showTranslated, meta?.hasTranslated, ensureBytes, flashHud, t]);
 
   const handleToggleOcr = useCallback(async () => {
     if (ocrResult) {
@@ -187,7 +313,9 @@ export const PinWindow: React.FC = () => {
       setSelectedOcrIds(new Set());
       flashHud(
         res.rawLines.length > 0
-          ? `OCR · ${res.rawLines.length} lines (${res.elapsedMs}ms)`
+          ? settings.language === "zh-CN"
+            ? `OCR · ${res.rawLines.length} 处 (${res.elapsedMs}ms)`
+            : `OCR · ${res.rawLines.length} lines (${res.elapsedMs}ms)`
           : settings.language === "zh-CN"
           ? "未检测到文字"
           : "No text detected"
@@ -206,47 +334,52 @@ export const PinWindow: React.FC = () => {
         ? ocrResult.rawLines
         : ocrResult.rawLines.filter((l) => selectedOcrIds.has(l.id));
       if (lines.length === 0) return;
-      await copyTextToClipboard(lines.map((l) => l.text).join("\n"));
-      flashHud(
-        settings.language === "zh-CN"
-          ? `已复制 ${lines.length} 处文本`
-          : `Copied ${lines.length} lines`
-      );
+      try {
+        await copyTextToClipboard(lines.map((l) => l.text).join("\n"));
+        flashHud(
+          settings.language === "zh-CN"
+            ? `已复制 ${lines.length} 处文本`
+            : `Copied ${lines.length} lines`
+        );
+      } catch (err) {
+        flashHud(`Copy failed: ${String(err)}`);
+      }
     },
     [ocrResult, selectedOcrIds, flashHud, settings.language]
   );
 
   const handleQuickCopyLine = useCallback(
     async (line: OcrLine) => {
-      await copyTextToClipboard(line.text);
-      flashHud(settings.language === "zh-CN" ? "已复制该行" : "Copied line");
+      try {
+        await copyTextToClipboard(line.text);
+        flashHud(settings.language === "zh-CN" ? "已复制该行" : "Copied line");
+      } catch (err) {
+        flashHud(`Copy failed: ${String(err)}`);
+      }
     },
     [flashHud, settings.language]
   );
 
   const handleTranslatePin = useCallback(async () => {
-    if (!pinId || !origBytes || trLoading) return;
+    if (!pinId || trLoading) return;
     setTrLoading(true);
     setOcrResult(null);
     setSelectedOcrIds(new Set());
     flashHud(settings.language === "zh-CN" ? "正在原位翻译..." : "Translating...");
     try {
+      const orig = await ensureBytes("original");
+      if (!orig) return;
       const res = await runPinTranslate(pinId, "auto");
       if (res.blocks.length === 0) {
         flashHud(settings.language === "zh-CN" ? "未检测到可翻译文字" : "No text found");
         return;
       }
-      const rendered = await renderTranslatedFromPngBytes(origBytes, res.blocks);
+      const rendered = await renderTranslatedFromPngBytes(orig, res.blocks);
       await updatePinTranslatedImage(pinId, rendered);
-      setTransBytes(rendered);
-      const nextUrl = URL.createObjectURL(
-        new Blob([rendered.buffer as ArrayBuffer], { type: "image/png" })
-      );
-      transUrlRef.current = nextUrl;
-      setTransUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextUrl;
-      });
+      transBytesRef.current = rendered;
+      const nextUrl = getPinImageUrl(pinId, "translated", Date.now());
+      await decodeOnImgEl(nextUrl);
+      setTransUrl(nextUrl);
       setMeta((m) => (m ? { ...m, hasTranslated: true } : m));
       setShowTranslated(true);
       setSweepKey((k) => k + 1);
@@ -256,9 +389,26 @@ export const PinWindow: React.FC = () => {
     } finally {
       setTrLoading(false);
     }
-  }, [pinId, origBytes, trLoading, flashHud, settings.language]);
+  }, [pinId, trLoading, ensureBytes, decodeOnImgEl, flashHud, settings.language]);
 
-  // Keyboard shortcuts (Esc close/exit OCR, O toggle OCR, Tab switch orig/trans, Ctrl+C copy, Ctrl+S save)
+  const toggleTranslatedView = useCallback(() => {
+    setShowTranslated((v) => {
+      const next = !v;
+      if (next) setSweepKey((k) => k + 1);
+      flashHud(
+        next
+          ? settings.language === "zh-CN"
+            ? "译图"
+            : "Translated"
+          : settings.language === "zh-CN"
+          ? "原图"
+          : "Original"
+      );
+      return next;
+    });
+  }, [flashHud, settings.language]);
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -277,12 +427,7 @@ export const PinWindow: React.FC = () => {
         void handleTranslatePin();
       } else if (e.key === "Tab" && meta?.hasTranslated) {
         e.preventDefault();
-        setShowTranslated((v) => {
-          const next = !v;
-          if (next) setSweepKey((k) => k + 1);
-          flashHud(next ? "译图" : "原图");
-          return next;
-        });
+        toggleTranslatedView();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         e.preventDefault();
         if (ocrResult) {
@@ -306,8 +451,8 @@ export const PinWindow: React.FC = () => {
     handleSave,
     handleToggleOcr,
     handleTranslatePin,
+    toggleTranslatedView,
     meta,
-    flashHud,
   ]);
 
   const onWheel = (e: React.WheelEvent) => {
@@ -315,7 +460,7 @@ export const PinWindow: React.FC = () => {
     if (e.ctrlKey || e.shiftKey) {
       applyOpacity(opacity + delta);
     } else {
-      void applyZoom(zoom + delta);
+      void applyZoom(zoomTargetRef.current + delta);
     }
   };
 
@@ -343,12 +488,7 @@ export const PinWindow: React.FC = () => {
       .listen<string>("pin:menu-action", (event) => {
         switch (event.payload) {
           case "toggle_translated":
-            setShowTranslated((v) => {
-              const next = !v;
-              if (next) setSweepKey((k) => k + 1);
-              flashHud(next ? "译图" : "原图");
-              return next;
-            });
+            toggleTranslatedView();
             break;
           case "ocr":
             void handleToggleOcr();
@@ -379,7 +519,16 @@ export const PinWindow: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, [applyZoom, applyOpacity, flashHud, handleClose, handleCopy, handleSave, handleToggleOcr, handleTranslatePin]);
+  }, [
+    applyZoom,
+    applyOpacity,
+    toggleTranslatedView,
+    handleClose,
+    handleCopy,
+    handleSave,
+    handleToggleOcr,
+    handleTranslatePin,
+  ]);
 
   const onContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -397,20 +546,21 @@ export const PinWindow: React.FC = () => {
   return (
     <div
       style={{ opacity: opacity / 100 }}
-      className="group relative h-screen w-screen overflow-hidden rounded-[10px] border border-[var(--border-2)] bg-transparent shadow-2xl"
+      className="group relative h-screen w-screen overflow-hidden rounded-[4px] bg-transparent ring-1 ring-inset ring-white/20"
       onWheel={onWheel}
       onMouseDown={onMouseDown}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
     >
-      {activeSrc && (
-        <img
-          src={activeSrc}
-          alt="Pinned capture"
-          draggable={false}
-          className="block h-full w-full object-contain"
-        />
-      )}
+      <img
+        ref={imgRef}
+        src={activeSrc || undefined}
+        crossOrigin="anonymous"
+        alt="Pinned capture"
+        draggable={false}
+        style={{ opacity: activeSrc ? 1 : 0 }}
+        className="block h-full w-full object-fill"
+      />
 
       {showTranslated && sweepKey > 0 && (
         <div key={sweepKey} className="scan-reveal-beam z-25" />
@@ -459,21 +609,14 @@ export const PinWindow: React.FC = () => {
         </div>
       )}
 
-      {/* Hover-Only Minimal Micro-Capsule (Snipaste Minimalism: Zero Idle Chrome) */}
+      {/* Hover-Only Minimal Micro-Capsule */}
       <div
         data-pin-ui
         className="absolute right-2.5 top-2.5 z-30 flex -translate-y-1 items-center gap-0.5 rounded-full border border-white/15 bg-[#141418]/84 p-0.5 opacity-0 shadow-lg backdrop-blur-md transition duration-150 group-hover:translate-y-0 group-hover:opacity-100"
       >
         {meta?.hasTranslated ? (
           <button
-            onClick={() => {
-              setShowTranslated((v) => {
-                const next = !v;
-                if (next) setSweepKey((k) => k + 1);
-                flashHud(next ? "译图" : "原图");
-                return next;
-              });
-            }}
+            onClick={toggleTranslatedView}
             className={`flex h-6 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-white transition ${
               showTranslated ? "bg-[#0067C0]" : "hover:bg-white/15"
             }`}
@@ -514,7 +657,7 @@ export const PinWindow: React.FC = () => {
         </div>
       )}
 
-      {/* Fluent Acrylic Right-Click Context Menu */}
+      {/* Fallback Browser-Only Context Menu */}
       {menuPos && (
         <div
           data-pin-ui
@@ -533,7 +676,7 @@ export const PinWindow: React.FC = () => {
               label={t("pinMenuSwitch")}
               shortcut="Tab"
               onClick={() => {
-                setShowTranslated((v) => !v);
+                toggleTranslatedView();
                 setMenuPos(null);
               }}
             />

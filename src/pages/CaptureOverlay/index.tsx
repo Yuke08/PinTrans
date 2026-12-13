@@ -11,16 +11,20 @@ import { OcrSelectableLayer } from "@/components/OcrSelectableLayer";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { translate } from "@/i18n";
 import {
+  copyCaptureRegion,
   copyImageToClipboard,
   copyTextToClipboard,
   createPin,
+  createPinFromCapture,
   dismissCapture,
   getCaptureImageBytes,
+  getCaptureImageUrl,
   getCaptureSession,
   isTauri,
   notifyCaptureReady,
   runInPlaceTranslate,
   runOcr,
+  saveCaptureRegion,
   saveImageToFile,
 } from "@/lib/tauri";
 import type {
@@ -55,16 +59,59 @@ const HANDLES: Array<{ id: ResizeHandle; cls: string; cursor: string }> = [
   { id: "w", cls: "top-1/2 -left-1 -translate-y-1/2", cursor: "ew-resize" },
 ];
 
+/**
+ * 4 lightweight GPU-composited scrim strips surrounding a clear cutout rect.
+ * Avoids the massive rasterization overhead of `box-shadow: 0 0 0 9999px` on 4K displays.
+ */
+const HoleScrim: React.FC<{ rect: SelectionRect; bgClass: string }> = ({ rect, bgClass }) => {
+  const x = Math.max(0, rect.x);
+  const y = Math.max(0, rect.y);
+  const w = Math.max(0, rect.w);
+  const h = Math.max(0, rect.h);
+  return (
+    <>
+      <div
+        className={`pointer-events-none fixed left-0 right-0 top-0 z-10 ${bgClass}`}
+        style={{ height: y }}
+      />
+      <div
+        className={`pointer-events-none fixed bottom-0 left-0 right-0 z-10 ${bgClass}`}
+        style={{ top: y + h }}
+      />
+      <div
+        className={`pointer-events-none fixed left-0 z-10 ${bgClass}`}
+        style={{ top: y, height: h, width: x }}
+      />
+      <div
+        className={`pointer-events-none fixed right-0 z-10 ${bgClass}`}
+        style={{ top: y, height: h, left: x + w }}
+      />
+    </>
+  );
+};
+
 export const CaptureOverlay: React.FC = () => {
   const { settings } = useSettingsStore();
   const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
 
-  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
   const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const rgbaRef = useRef<Uint8Array | null>(null);
+  const magBoxRef = useRef<HTMLDivElement | null>(null);
+  const magPosRef = useRef<HTMLSpanElement | null>(null);
+  const magSwatchRef = useRef<HTMLElement | null>(null);
+  const magColorRef = useRef<HTMLSpanElement | null>(null);
+
+  const fallbackBlobUrlRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const actionBusyRef = useRef(false);
   const textCommittedRef = useRef(false);
+  const hoveredWinRef = useRef<DetectedWindow | null>(null);
+  const cursorRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pixelColorRef = useRef<{ hex: string; rgb: string }>({
+    hex: "#000000",
+    rgb: "0, 0, 0",
+  });
+  const showRgbRef = useRef(false);
 
   const [session, setSession] = useState<CaptureMetadata | null>(null);
   const [imageReady, setImageReady] = useState(false);
@@ -78,12 +125,7 @@ export const CaptureOverlay: React.FC = () => {
   const [selection, setSelection] = useState<SelectionRect | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
 
-  // Magnifier & Color Picker
-  const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [pixelColor, setPixelColor] = useState<{ hex: string; rgb: string }>({
-    hex: "#000000",
-    rgb: "0, 0, 0",
-  });
+  // Magnifier display mode (only toggles on Shift keypress, never on mousemove)
   const [showRgb, setShowRgb] = useState(false);
 
   // Non-destructive Vector Annotations
@@ -113,10 +155,14 @@ export const CaptureOverlay: React.FC = () => {
   const flashToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 1900);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
   const clearOverlayState = useCallback(() => {
+    hoveredWinRef.current = null;
+    if (magBoxRef.current) {
+      magBoxRef.current.style.transform = "translate3d(-9999px, -9999px, 0)";
+    }
     setSelection(null);
     setHoveredWin(null);
     setDragState(null);
@@ -134,62 +180,69 @@ export const CaptureOverlay: React.FC = () => {
     setComparingOriginal(false);
   }, []);
 
+  const revokeFallbackUrl = useCallback(() => {
+    if (fallbackBlobUrlRef.current) {
+      URL.revokeObjectURL(fallbackBlobUrlRef.current);
+      fallbackBlobUrlRef.current = null;
+    }
+  }, []);
+
   const loadSessionImage = useCallback(
     async (meta: CaptureMetadata) => {
       const seq = ++loadSeqRef.current;
       setSession(meta);
       clearOverlayState();
       setImageReady(false);
-      rgbaRef.current = null;
       actionBusyRef.current = false;
+      revokeFallbackUrl();
+
+      const img = bgImgRef.current;
+      if (!img) {
+        await notifyCaptureReady(meta.sessionId);
+        return;
+      }
+
+      const decodeUrl = async (url: string): Promise<boolean> => {
+        img.crossOrigin = "anonymous";
+        img.src = url;
+        try {
+          await img.decode();
+          return true;
+        } catch {
+          return img.complete && img.naturalWidth > 0;
+        }
+      };
 
       try {
-        const bytes = await getCaptureImageBytes();
+        // Primary zero-copy path: stream 24-bit BMP directly via custom pintrans:// protocol
+        const primaryUrl = getCaptureImageUrl(meta.sessionId);
+        let ok = await decodeUrl(primaryUrl);
         if (seq !== loadSeqRef.current) return;
 
-        const canvas = bgCanvasRef.current;
-        if (canvas) {
-          const expectedRgbaLen = meta.width * meta.height * 4;
-          if (bytes.byteLength === expectedRgbaLen && meta.width > 0 && meta.height > 0) {
-            canvas.width = meta.width;
-            canvas.height = meta.height;
-            const ctx = canvas.getContext("2d", { willReadFrequently: true });
-            if (ctx) {
-              const clamped = new Uint8ClampedArray(
-                bytes.buffer as ArrayBuffer,
-                bytes.byteOffset,
-                bytes.byteLength
-              );
-              ctx.putImageData(new ImageData(clamped, meta.width, meta.height), 0, 0);
-            }
-            rgbaRef.current = bytes;
-            setImageReady(true);
-          } else {
-            const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
-            const bitmap = await createImageBitmap(blob);
-            if (seq !== loadSeqRef.current) {
-              bitmap.close();
-              return;
-            }
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            const ctx = canvas.getContext("2d", { willReadFrequently: true });
-            ctx?.drawImage(bitmap, 0, 0);
-            bitmap.close();
-            setImageReady(true);
-          }
+        // Fallback path via IPC binary response if custom protocol is unavailable
+        if (!ok) {
+          const bytes = await getCaptureImageBytes();
+          if (seq !== loadSeqRef.current) return;
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/bmp" });
+          const blobUrl = URL.createObjectURL(blob);
+          fallbackBlobUrlRef.current = blobUrl;
+          ok = await decodeUrl(blobUrl);
+          if (seq !== loadSeqRef.current) return;
         }
-        // IMPORTANT: Never gate notifyCaptureReady() on requestAnimationFrame!
-        // On Windows WebView2, rAF is suspended on hidden (visible: false) windows.
-        await notifyCaptureReady();
+
+        if (ok) {
+          setImageReady(true);
+        }
+        // Never gate notifyCaptureReady on requestAnimationFrame (rAF is paused on hidden WebView2 windows)
+        await notifyCaptureReady(meta.sessionId);
       } catch (err) {
         console.error("Failed to load capture image:", err);
         if (seq === loadSeqRef.current) {
-          await notifyCaptureReady();
+          await notifyCaptureReady(meta.sessionId);
         }
       }
     },
-    [clearOverlayState]
+    [clearOverlayState, revokeFallbackUrl]
   );
 
   useEffect(() => {
@@ -224,13 +277,13 @@ export const CaptureOverlay: React.FC = () => {
 
       const fnClear = await win.listen("capture:clear", () => {
         loadSeqRef.current += 1;
-        rgbaRef.current = null;
         actionBusyRef.current = false;
+        setSession(null);
         clearOverlayState();
         setImageReady(false);
-        const c = bgCanvasRef.current;
-        if (c) {
-          c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+        revokeFallbackUrl();
+        if (bgImgRef.current) {
+          bgImgRef.current.removeAttribute("src");
         }
       });
       if (disposed) {
@@ -244,106 +297,146 @@ export const CaptureOverlay: React.FC = () => {
       disposed = true;
       unlistenReady?.();
       unlistenClear?.();
+      revokeFallbackUrl();
     };
-  }, [loadSessionImage, clearOverlayState]);
+  }, [loadSessionImage, clearOverlayState, revokeFallbackUrl]);
 
-  const toCanvasCoords = useCallback((clientX: number, clientY: number) => {
-    const canvas = bgCanvasRef.current;
-    if (!canvas || canvas.width === 0) return { x: clientX, y: clientY };
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / Math.max(1, rect.width);
-    const scaleY = canvas.height / Math.max(1, rect.height);
-    return {
-      x: Math.max(0, Math.min(canvas.width, Math.round((clientX - rect.left) * scaleX))),
-      y: Math.max(0, Math.min(canvas.height, Math.round((clientY - rect.top) * scaleY))),
-    };
-  }, []);
+  const toCanvasCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const img = bgImgRef.current;
+      const srcW = img?.naturalWidth || session?.width || 0;
+      const srcH = img?.naturalHeight || session?.height || 0;
+      if (!img || srcW === 0 || srcH === 0) return { x: clientX, y: clientY };
+      const rect = img.getBoundingClientRect();
+      const scaleX = srcW / Math.max(1, rect.width);
+      const scaleY = srcH / Math.max(1, rect.height);
+      return {
+        x: Math.max(0, Math.min(srcW, Math.round((clientX - rect.left) * scaleX))),
+        y: Math.max(0, Math.min(srcH, Math.round((clientY - rect.top) * scaleY))),
+      };
+    },
+    [session]
+  );
 
-  const toCssRect = useCallback((r: SelectionRect) => {
-    const canvas = bgCanvasRef.current;
-    if (!canvas || canvas.width === 0) return r;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = rect.width / Math.max(1, canvas.width);
-    const scaleY = rect.height / Math.max(1, canvas.height);
-    return {
-      x: r.x * scaleX,
-      y: r.y * scaleY,
-      w: r.w * scaleX,
-      h: r.h * scaleY,
-    };
-  }, []);
+  const toCssRect = useCallback(
+    (r: SelectionRect) => {
+      const img = bgImgRef.current;
+      const srcW = img?.naturalWidth || session?.width || 0;
+      const srcH = img?.naturalHeight || session?.height || 0;
+      if (!img || srcW === 0 || srcH === 0) return r;
+      const rect = img.getBoundingClientRect();
+      const scaleX = rect.width / Math.max(1, srcW);
+      const scaleY = rect.height / Math.max(1, srcH);
+      return {
+        x: r.x * scaleX,
+        y: r.y * scaleY,
+        w: r.w * scaleX,
+        h: r.h * scaleY,
+      };
+    },
+    [session]
+  );
 
-  // Draw 11x11 Pixel Magnifier with crisp pixel grid overlay
-  const updateMagnifier = useCallback((px: number, py: number) => {
-    const src = bgCanvasRef.current;
-    const mag = magCanvasRef.current;
-    if (!src || !mag || src.width === 0) return;
-    const sctx = src.getContext("2d", { willReadFrequently: true });
-    const mctx = mag.getContext("2d");
-    if (!sctx || !mctx) return;
+  // Draw 11x7 Pixel Magnifier and update position/color directly via DOM refs (zero React re-renders)
+  const updateMagnifierDirect = useCallback(
+    (clientX: number, clientY: number, px: number, py: number) => {
+      const box = magBoxRef.current;
+      if (box) {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const magLeft = clientX + 24 + 146 > vw ? clientX - 160 : clientX + 20;
+        const magTop = clientY + 24 + 150 > vh ? clientY - 162 : clientY + 20;
+        box.style.transform = `translate3d(${magLeft}px, ${magTop}px, 0)`;
+      }
 
-    const cols = 11;
-    const rows = 7;
-    const halfX = Math.floor(cols / 2);
-    const halfY = Math.floor(rows / 2);
-    const sx = Math.max(0, Math.min(src.width - 1, px));
-    const sy = Math.max(0, Math.min(src.height - 1, py));
+      if (magPosRef.current) {
+        magPosRef.current.textContent = `${px}, ${py}`;
+      }
 
-    mctx.imageSmoothingEnabled = false;
-    mctx.clearRect(0, 0, mag.width, mag.height);
-    mctx.drawImage(src, sx - halfX, sy - halfY, cols, rows, 0, 0, mag.width, mag.height);
+      const src = bgImgRef.current;
+      const mag = magCanvasRef.current;
+      if (!src || !mag || src.naturalWidth === 0 || !src.complete) return;
+      const mctx = mag.getContext("2d", { willReadFrequently: true });
+      if (!mctx) return;
 
-    // Subtle 1px pixel grid lines
-    const cellW = mag.width / cols;
-    const cellH = mag.height / rows;
-    mctx.strokeStyle = "rgba(255,255,255,0.12)";
-    mctx.lineWidth = 1;
-    mctx.beginPath();
-    for (let i = 1; i < cols; i++) {
-      const gx = Math.round(i * cellW) + 0.5;
-      mctx.moveTo(gx, 0);
-      mctx.lineTo(gx, mag.height);
-    }
-    for (let j = 1; j < rows; j++) {
-      const gy = Math.round(j * cellH) + 0.5;
-      mctx.moveTo(0, gy);
-      mctx.lineTo(mag.width, gy);
-    }
-    mctx.stroke();
+      const cols = 11;
+      const rows = 7;
+      const halfX = Math.floor(cols / 2);
+      const halfY = Math.floor(rows / 2);
+      const sx = Math.max(0, Math.min(src.naturalWidth - 1, px));
+      const sy = Math.max(0, Math.min(src.naturalHeight - 1, py));
 
-    let r = 0;
-    let g = 0;
-    let b = 0;
-    const raw = rgbaRef.current;
-    if (raw && raw.length >= (sy * src.width + sx + 1) * 4) {
-      const off = (sy * src.width + sx) * 4;
-      r = raw[off];
-      g = raw[off + 1];
-      b = raw[off + 2];
-    } else {
-      const data = sctx.getImageData(sx, sy, 1, 1).data;
-      r = data[0];
-      g = data[1];
-      b = data[2];
-    }
-    const hex = `#${[r, g, b]
-      .map((v) => v.toString(16).padStart(2, "0"))
-      .join("")
-      .toUpperCase()}`;
-    setPixelColor({ hex, rgb: `${r}, ${g}, ${b}` });
-  }, []);
+      mctx.imageSmoothingEnabled = false;
+      mctx.clearRect(0, 0, mag.width, mag.height);
+      mctx.drawImage(src, sx - halfX, sy - halfY, cols, rows, 0, 0, mag.width, mag.height);
+
+      // Sample center pixel BEFORE drawing grid lines so grid overlay never tints the color reading
+      const centerPixel = mctx.getImageData(
+        Math.floor(mag.width / 2),
+        Math.floor(mag.height / 2),
+        1,
+        1
+      ).data;
+      const r = centerPixel[0];
+      const g = centerPixel[1];
+      const b = centerPixel[2];
+      const hex = `#${[r, g, b]
+        .map((v) => v.toString(16).padStart(2, "0"))
+        .join("")
+        .toUpperCase()}`;
+      const rgb = `${r}, ${g}, ${b}`;
+      pixelColorRef.current = { hex, rgb };
+
+      if (magSwatchRef.current) {
+        magSwatchRef.current.style.background = hex;
+      }
+      if (magColorRef.current) {
+        magColorRef.current.textContent = showRgbRef.current ? rgb : hex;
+      }
+
+      // Subtle 1px pixel grid lines
+      const cellW = mag.width / cols;
+      const cellH = mag.height / rows;
+      mctx.strokeStyle = "rgba(255,255,255,0.12)";
+      mctx.lineWidth = 1;
+      mctx.beginPath();
+      for (let i = 1; i < cols; i++) {
+        const gx = Math.round(i * cellW) + 0.5;
+        mctx.moveTo(gx, 0);
+        mctx.lineTo(gx, mag.height);
+      }
+      for (let j = 1; j < rows; j++) {
+        const gy = Math.round(j * cellH) + 0.5;
+        mctx.moveTo(0, gy);
+        mctx.lineTo(mag.width, gy);
+      }
+      mctx.stroke();
+    },
+    []
+  );
 
   const handleCopy = useCallback(async () => {
-    const canvas = bgCanvasRef.current;
-    if (actionBusyRef.current || !canvas || !selection || selection.w < 2 || selection.h < 2) return;
+    const src = bgImgRef.current;
+    if (actionBusyRef.current || !src || !selection || selection.w < 2 || selection.h < 2) return;
     actionBusyRef.current = true;
     try {
-      const png =
-        trResult && !comparingOriginal
-          ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
-          : await exportSelectionPng(canvas, selection, annotations);
-      await copyImageToClipboard(png);
-      await dismissCapture();
+      const hasCustomLayers = annotations.length > 0 || (Boolean(trResult) && !comparingOriginal);
+      if (!hasCustomLayers && isTauri()) {
+        // Ultra-fast native path: crop & write Win32 CF_DIB + PNG directly in Rust (<10ms)
+        await copyCaptureRegion({
+          x: selection.x,
+          y: selection.y,
+          width: selection.w,
+          height: selection.h,
+        });
+      } else {
+        const png =
+          trResult && !comparingOriginal
+            ? await exportTranslatedSelectionPng(src, selection, trResult.blocks, annotations)
+            : await exportSelectionPng(src, selection, annotations);
+        await copyImageToClipboard(png);
+        await dismissCapture();
+      }
     } catch (err) {
       flashToast(`Copy failed: ${String(err)}`);
     } finally {
@@ -352,22 +445,33 @@ export const CaptureOverlay: React.FC = () => {
   }, [selection, annotations, trResult, comparingOriginal, flashToast]);
 
   const handlePin = useCallback(async () => {
-    const canvas = bgCanvasRef.current;
-    if (actionBusyRef.current || !canvas || !selection || !session || selection.w < 2 || selection.h < 2) return;
+    const src = bgImgRef.current;
+    if (actionBusyRef.current || !src || !selection || !session || selection.w < 2 || selection.h < 2)
+      return;
     actionBusyRef.current = true;
     try {
-      const origPng = await exportSelectionPng(canvas, selection, annotations);
-      const transPng = trResult
-        ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
-        : undefined;
-      await createPin({
-        pngBytes: origPng,
-        translatedPngBytes: transPng,
-        x: session.originX + selection.x,
-        y: session.originY + selection.y,
-        width: selection.w,
-        height: selection.h,
-      });
+      if (annotations.length === 0 && !trResult && isTauri()) {
+        // Ultra-fast native path: zero canvas.toBlob, zero IPC image bytes, instant standby pin handoff
+        await createPinFromCapture({
+          x: selection.x,
+          y: selection.y,
+          width: selection.w,
+          height: selection.h,
+        });
+      } else {
+        const origPng = await exportSelectionPng(src, selection, annotations);
+        const transPng = trResult
+          ? await exportTranslatedSelectionPng(src, selection, trResult.blocks, annotations)
+          : undefined;
+        await createPin({
+          pngBytes: origPng,
+          translatedPngBytes: transPng,
+          x: session.originX + selection.x,
+          y: session.originY + selection.y,
+          width: selection.w,
+          height: selection.h,
+        });
+      }
     } catch (err) {
       flashToast(`Pin failed: ${String(err)}`);
     } finally {
@@ -376,8 +480,8 @@ export const CaptureOverlay: React.FC = () => {
   }, [selection, annotations, session, trResult, flashToast]);
 
   const handleSave = useCallback(async () => {
-    const canvas = bgCanvasRef.current;
-    if (actionBusyRef.current || !canvas || !selection || selection.w < 2 || selection.h < 2) return;
+    const src = bgImgRef.current;
+    if (actionBusyRef.current || !src || !selection || selection.w < 2 || selection.h < 2) return;
     actionBusyRef.current = true;
     let saved = false;
     try {
@@ -389,11 +493,22 @@ export const CaptureOverlay: React.FC = () => {
         filters: [{ name: "PNG Image", extensions: ["png"] }],
       });
       if (!filePath) return;
-      const png =
-        trResult && !comparingOriginal
-          ? await exportTranslatedSelectionPng(canvas, selection, trResult.blocks, annotations)
-          : await exportSelectionPng(canvas, selection, annotations);
-      await saveImageToFile(filePath, png);
+
+      const hasCustomLayers = annotations.length > 0 || (Boolean(trResult) && !comparingOriginal);
+      if (!hasCustomLayers && isTauri()) {
+        await saveCaptureRegion(filePath, {
+          x: selection.x,
+          y: selection.y,
+          width: selection.w,
+          height: selection.h,
+        });
+      } else {
+        const png =
+          trResult && !comparingOriginal
+            ? await exportTranslatedSelectionPng(src, selection, trResult.blocks, annotations)
+            : await exportSelectionPng(src, selection, annotations);
+        await saveImageToFile(filePath, png);
+      }
       saved = true;
       await dismissCapture();
     } catch (err) {
@@ -427,10 +542,9 @@ export const CaptureOverlay: React.FC = () => {
   const triggerOcrForSelection = useCallback(
     async (selOverride?: SelectionRect) => {
       const targetSel = selOverride ?? selection;
-      const canvas = bgCanvasRef.current;
-      if (!canvas || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
+      const src = bgImgRef.current;
+      if (!src || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
 
-      // Toggle off if OCR is already active
       if (!selOverride && ocrResult) {
         setOcrResult(null);
         setSelectedOcrIds(new Set());
@@ -440,8 +554,7 @@ export const CaptureOverlay: React.FC = () => {
       setActiveTool("none");
       setOcrLoading(true);
       try {
-        // Strictly export RAW base image without vector annotations for OCR accuracy
-        const rawPng = await exportSelectionPng(canvas, targetSel, []);
+        const rawPng = await exportSelectionPng(src, targetSel, []);
         const res = await runOcr(rawPng, "ch");
         setOcrResult(res);
         setSelectedOcrIds(new Set());
@@ -467,20 +580,28 @@ export const CaptureOverlay: React.FC = () => {
         : ocrResult.rawLines.filter((l) => selectedOcrIds.has(l.id));
       if (picked.length === 0) return;
       const text = picked.map((l) => l.text).join("\n");
-      await copyTextToClipboard(text);
-      flashToast(
-        settings.language === "zh-CN"
-          ? `已复制 ${picked.length} 处识别文本`
-          : `Copied ${picked.length} text lines`
-      );
+      try {
+        await copyTextToClipboard(text);
+        flashToast(
+          settings.language === "zh-CN"
+            ? `已复制 ${picked.length} 处识别文本`
+            : `Copied ${picked.length} text lines`
+        );
+      } catch (err) {
+        flashToast(`Copy failed: ${String(err)}`);
+      }
     },
     [ocrResult, selectedOcrIds, flashToast, settings.language]
   );
 
   const handleQuickCopyLine = useCallback(
     async (line: OcrLine) => {
-      await copyTextToClipboard(line.text);
-      flashToast(settings.language === "zh-CN" ? "已复制该行文本" : "Copied line");
+      try {
+        await copyTextToClipboard(line.text);
+        flashToast(settings.language === "zh-CN" ? "已复制该行文本" : "Copied line");
+      } catch (err) {
+        flashToast(`Copy failed: ${String(err)}`);
+      }
     },
     [flashToast, settings.language]
   );
@@ -488,10 +609,9 @@ export const CaptureOverlay: React.FC = () => {
   const triggerTranslateForSelection = useCallback(
     async (opts?: { selOverride?: SelectionRect; langOverride?: string; forceRun?: boolean }) => {
       const targetSel = opts?.selOverride ?? selection;
-      const canvas = bgCanvasRef.current;
-      if (!canvas || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
+      const src = bgImgRef.current;
+      if (!src || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
 
-      // Toggle off when user clicks Translate button again without changing language
       if (!opts?.forceRun && !opts?.selOverride && !opts?.langOverride && trResult) {
         setTrResult(null);
         setComparingOriginal(false);
@@ -507,7 +627,7 @@ export const CaptureOverlay: React.FC = () => {
 
       try {
         const cached = opts?.selOverride ? null : trResult?.ocr ?? ocrResult ?? null;
-        const rawPng = cached ? new Uint8Array(0) : await exportSelectionPng(canvas, targetSel, []);
+        const rawPng = cached ? new Uint8Array(0) : await exportSelectionPng(src, targetSel, []);
         const res = await runInPlaceTranslate({
           pngBytes: rawPng,
           targetLang: nextLang,
@@ -580,11 +700,22 @@ export const CaptureOverlay: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && selection) {
         e.preventDefault();
         void handleSave();
-      } else if (e.key.toLowerCase() === "c" && !selection) {
-        void copyTextToClipboard(showRgb ? `rgb(${pixelColor.rgb})` : pixelColor.hex);
-        flashToast(showRgb ? `rgb(${pixelColor.rgb})` : pixelColor.hex);
+      } else if (e.key.toLowerCase() === "c" && !selection && !e.ctrlKey && !e.altKey) {
+        const val = showRgbRef.current
+          ? `rgb(${pixelColorRef.current.rgb})`
+          : pixelColorRef.current.hex;
+        void copyTextToClipboard(val)
+          .then(() => flashToast(val))
+          .catch((err) => flashToast(`Copy failed: ${String(err)}`));
       } else if (e.key === "Shift" && !selection) {
-        setShowRgb((v) => !v);
+        const next = !showRgbRef.current;
+        showRgbRef.current = next;
+        setShowRgb(next);
+        if (magColorRef.current) {
+          magColorRef.current.textContent = next
+            ? pixelColorRef.current.rgb
+            : pixelColorRef.current.hex;
+        }
       } else if (selection && !e.ctrlKey && !e.altKey) {
         const k = e.key.toLowerCase();
         if (k === "r") setActiveTool((v) => (v === "rect" ? "none" : "rect"));
@@ -612,8 +743,6 @@ export const CaptureOverlay: React.FC = () => {
     copyOcrLines,
     triggerOcrForSelection,
     triggerTranslateForSelection,
-    showRgb,
-    pixelColor,
     flashToast,
   ]);
 
@@ -699,7 +828,6 @@ export const CaptureOverlay: React.FC = () => {
         return;
       }
 
-      // Move confirmed selection box smoothly when no annotation tool is active
       if (inside && activeTool === "none") {
         setOcrResult(null);
         setSelectedOcrIds(new Set());
@@ -715,24 +843,24 @@ export const CaptureOverlay: React.FC = () => {
       }
     }
 
-    // Preserve currently hovered smart window before clearing overlay state
-    const clickedWin = !selection ? hoveredWin : null;
+    const clickedWin = !selection ? hoveredWinRef.current : null;
     clearOverlayState();
     setDragState({ kind: "create", originX: pt.x, originY: pt.y, pendingWin: clickedWin });
     setSelection({ x: pt.x, y: pt.y, w: 0, h: 0 });
   };
 
   const onStageMouseMove = (e: React.MouseEvent) => {
-    setCursor({ x: e.clientX, y: e.clientY });
+    cursorRef.current = { x: e.clientX, y: e.clientY };
     const pt = toCanvasCoords(e.clientX, e.clientY);
-    const canvas = bgCanvasRef.current;
+    const srcW = bgImgRef.current?.naturalWidth || session?.width || 0;
+    const srcH = bgImgRef.current?.naturalHeight || session?.height || 0;
 
     if (
       imageReady &&
       settings.showMagnifier &&
       (!selection || dragState?.kind === "create" || dragState?.kind === "resize")
     ) {
-      updateMagnifier(pt.x, pt.y);
+      updateMagnifierDirect(e.clientX, e.clientY, pt.x, pt.y);
     }
 
     if (draftAnno && selection) {
@@ -746,7 +874,7 @@ export const CaptureOverlay: React.FC = () => {
       return;
     }
 
-    if (dragState && canvas) {
+    if (dragState && srcW > 0 && srcH > 0) {
       if (dragState.kind === "create") {
         setSelection({
           x: Math.min(dragState.originX, pt.x),
@@ -757,8 +885,8 @@ export const CaptureOverlay: React.FC = () => {
       } else if (dragState.kind === "move") {
         const dx = pt.x - dragState.startX;
         const dy = pt.y - dragState.startY;
-        const nx = Math.max(0, Math.min(canvas.width - dragState.initial.w, dragState.initial.x + dx));
-        const ny = Math.max(0, Math.min(canvas.height - dragState.initial.h, dragState.initial.y + dy));
+        const nx = Math.max(0, Math.min(srcW - dragState.initial.w, dragState.initial.x + dx));
+        const ny = Math.max(0, Math.min(srcH - dragState.initial.h, dragState.initial.y + dy));
         setSelection({ ...dragState.initial, x: nx, y: ny });
       } else if (dragState.kind === "resize") {
         const { handle, initial } = dragState;
@@ -768,9 +896,9 @@ export const CaptureOverlay: React.FC = () => {
         let bottom = initial.y + initial.h;
 
         if (handle.includes("w")) left = Math.min(right - 8, Math.max(0, pt.x));
-        if (handle.includes("e")) right = Math.max(left + 8, Math.min(canvas.width, pt.x));
+        if (handle.includes("e")) right = Math.max(left + 8, Math.min(srcW, pt.x));
         if (handle.includes("n")) top = Math.min(bottom - 8, Math.max(0, pt.y));
-        if (handle.includes("s")) bottom = Math.max(top + 8, Math.min(canvas.height, pt.y));
+        if (handle.includes("s")) bottom = Math.max(top + 8, Math.min(srcH, pt.y));
 
         setSelection({ x: left, y: top, w: right - left, h: bottom - top });
       }
@@ -782,7 +910,10 @@ export const CaptureOverlay: React.FC = () => {
         session.windows.find(
           (w) => pt.x >= w.x && pt.x <= w.x + w.width && pt.y >= w.y && pt.y <= w.y + w.height
         ) ?? null;
-      setHoveredWin(hit);
+      if (hoveredWinRef.current?.hwnd !== hit?.hwnd) {
+        hoveredWinRef.current = hit;
+        setHoveredWin(hit);
+      }
     }
   };
 
@@ -821,7 +952,6 @@ export const CaptureOverlay: React.FC = () => {
           setSelection(null);
         }
       }
-      // One-shot shortcuts automatically trigger OCR (Ctrl+Shift+O) or Translate (Alt+F1) upon release
       if (wasCreate && finalSel && finalSel.w >= 8 && finalSel.h >= 8) {
         if (session?.mode === "ocr") {
           void triggerOcrForSelection(finalSel);
@@ -875,10 +1005,8 @@ export const CaptureOverlay: React.FC = () => {
     settings.showMagnifier &&
     imageReady &&
     (!activeRect || dragState?.kind === "create" || dragState?.kind === "resize");
-  const magLeft = cursor.x + 24 + 146 > viewport.w ? cursor.x - 160 : cursor.x + 20;
-  const magTop = cursor.y + 24 + 150 > viewport.h ? cursor.y - 162 : cursor.y + 20;
 
-  // Smart viewport-clamped toolbar placement (never clipped on narrow or edge selections)
+  // Smart viewport-clamped toolbar placement
   const toolbarEstW = 540;
   const toolbarEstH = activeTool !== "none" ? 90 : 44;
   let tbLeft = 8;
@@ -898,15 +1026,26 @@ export const CaptureOverlay: React.FC = () => {
 
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden cursor-crosshair select-none"
+      className="relative h-screen w-screen overflow-hidden cursor-crosshair select-none bg-black"
       onMouseDown={onStageMouseDown}
       onMouseMove={onStageMouseMove}
       onMouseUp={onStageMouseUp}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <canvas ref={bgCanvasRef} className="block h-full w-full" />
+      <img
+        ref={bgImgRef}
+        alt=""
+        crossOrigin="anonymous"
+        draggable={false}
+        className="block h-full w-full"
+      />
 
-      {!activeRect && <div className="pointer-events-none absolute inset-0 bg-black/38" />}
+      {/* Lightweight GPU-composited scrims */}
+      {!activeRect && !detectRect && (
+        <div className="pointer-events-none fixed inset-0 z-10 bg-black/38" />
+      )}
+      {!activeRect && detectRect && <HoleScrim rect={detectRect} bgClass="bg-black/38" />}
+      {activeRect && <HoleScrim rect={activeRect} bgClass="bg-black/50" />}
 
       {/* Smart Window Detection Highlight */}
       {detectRect && (
@@ -917,9 +1056,10 @@ export const CaptureOverlay: React.FC = () => {
             width: detectRect.w,
             height: detectRect.h,
           }}
-          className="pointer-events-none absolute z-15 border-2 border-[#38BDF8] shadow-[0_0_0_9999px_rgba(0,0,0,0.34),inset_0_0_0_1px_rgba(255,255,255,0.28)]"
+          className="pointer-events-none absolute z-15 border-2 border-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)]"
         >
-          <div className="mono absolute left-0 flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/40 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg backdrop-blur-md"
+          <div
+            className="mono absolute left-0 flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/40 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg"
             style={{ top: detectRect.y < 36 ? 8 : -32 }}
           >
             <Icon name="appWindow" size={13} className="text-[#60CDFF]" />
@@ -942,7 +1082,7 @@ export const CaptureOverlay: React.FC = () => {
             height: activeRect.h,
             cursor: activeTool !== "none" ? "crosshair" : "move",
           }}
-          className="absolute z-20 border-[1.5px] border-[#38BDF8] shadow-[0_0_0_9999px_rgba(0,0,0,0.50)]"
+          className="absolute z-20 border-[1.5px] border-[#38BDF8]"
         >
           {/* Interactive 8 Resize Handles */}
           {HANDLES.map((h) => (
@@ -955,22 +1095,22 @@ export const CaptureOverlay: React.FC = () => {
             />
           ))}
 
-          {/* Top-Left Dimension Pill (flips inside if selection touches top screen edge) */}
+          {/* Top-Left Dimension Pill */}
           <div
             style={{ top: activeRect.y < 30 ? 6 : -28 }}
-            className="mono pointer-events-none absolute left-0 flex h-6 items-center gap-2 rounded-[6px] border border-white/15 bg-[#121216]/90 px-2.5 text-[11.5px] text-[#F4F4F6] shadow-md backdrop-blur-md"
+            className="mono pointer-events-none absolute left-0 flex h-6 items-center gap-2 rounded-[6px] border border-white/15 bg-[#121216]/90 px-2.5 text-[11.5px] text-[#F4F4F6] shadow-md"
           >
             <span>
               {Math.round(selection.w)} × {Math.round(selection.h)}
             </span>
           </div>
 
-          {/* WeChat-Style In-Place Overlay Translation (beneath independent vector annotations!) */}
+          {/* WeChat-Style In-Place Overlay Translation */}
           {trResult && (
             <InPlaceTranslateView
               result={trResult}
               visible={!comparingOriginal}
-              sourceCanvas={bgCanvasRef.current}
+              sourceCanvas={bgImgRef.current}
               selection={selection}
               sweepKey={sweepKey}
             />
@@ -980,7 +1120,7 @@ export const CaptureOverlay: React.FC = () => {
             selection={selection}
             annotations={annotations}
             draft={draftAnno}
-            sourceCanvas={bgCanvasRef.current}
+            sourceCanvas={bgImgRef.current}
           />
 
           {/* Floating In-Place Translation Control Strip */}
@@ -1330,37 +1470,40 @@ export const CaptureOverlay: React.FC = () => {
         </div>
       )}
 
-      {/* Pixel Magnifier Loupe */}
-      {showMagnifier && (
-        <div
-          style={{ left: magLeft, top: magTop }}
-          className="pointer-events-none fixed z-50 w-[140px] overflow-hidden rounded-[10px] border border-white/15 bg-[#141418]/95 shadow-2xl"
-        >
-          <div className="relative h-[88px] w-[140px]">
-            <canvas ref={magCanvasRef} width={140} height={88} className="block h-full w-full" />
-            <div className="absolute left-1/2 top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 border-2 border-[#60CDFF] shadow-[0_0_0_1px_rgba(0,0,0,0.8)]" />
-          </div>
-          <div className="mono flex flex-col gap-0.5 px-2 py-1.5 text-[10.5px] text-[#F4F4F6]">
-            <div className="flex justify-between">
-              <span className="opacity-60">POS</span>
-              <span>
-                {toCanvasCoords(cursor.x, cursor.y).x}, {toCanvasCoords(cursor.x, cursor.y).y}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1">
-                <i
-                  style={{ background: pixelColor.hex }}
-                  className="inline-block h-2.5 w-2.5 rounded-[2px] border border-white/40"
-                />
-                {showRgb ? "RGB" : "HEX"}
-              </span>
-              <span>{showRgb ? pixelColor.rgb : pixelColor.hex}</span>
-            </div>
-            <div className="text-[9.5px] text-[#94A3B8]">{t("magHint")}</div>
-          </div>
+      {/* Pixel Magnifier Loupe (positioned via GPU transform without React state updates) */}
+      <div
+        ref={magBoxRef}
+        style={{
+          left: 0,
+          top: 0,
+          transform: "translate3d(-9999px, -9999px, 0)",
+          visibility: showMagnifier ? "visible" : "hidden",
+        }}
+        className="pointer-events-none fixed z-50 w-[140px] overflow-hidden rounded-[10px] border border-white/15 bg-[#141418]/95 shadow-2xl will-change-transform"
+      >
+        <div className="relative h-[88px] w-[140px]">
+          <canvas ref={magCanvasRef} width={140} height={88} className="block h-full w-full" />
+          <div className="absolute left-1/2 top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 border-2 border-[#60CDFF] shadow-[0_0_0_1px_rgba(0,0,0,0.8)]" />
         </div>
-      )}
+        <div className="mono flex flex-col gap-0.5 px-2 py-1.5 text-[10.5px] text-[#F4F4F6]">
+          <div className="flex justify-between">
+            <span className="opacity-60">POS</span>
+            <span ref={magPosRef}>0, 0</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1">
+              <i
+                ref={magSwatchRef}
+                style={{ background: "#000000" }}
+                className="inline-block h-2.5 w-2.5 rounded-[2px] border border-white/40"
+              />
+              {showRgb ? "RGB" : "HEX"}
+            </span>
+            <span ref={magColorRef}>#000000</span>
+          </div>
+          <div className="text-[9.5px] text-[#94A3B8]">{t("magHint")}</div>
+        </div>
+      </div>
 
       {toast && (
         <div className="fixed bottom-12 left-1/2 z-60 -translate-x-1/2 rounded-full border border-white/15 bg-[#121216]/94 px-4 py-1.5 text-[12.5px] text-[#F4F4F6] shadow-xl backdrop-blur-md">
