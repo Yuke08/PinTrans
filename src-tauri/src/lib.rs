@@ -50,7 +50,7 @@ async fn dismiss_capture(app: AppHandle) {
 
 #[tauri::command]
 async fn capture_frame_ready(app: AppHandle, session_id: Option<String>) {
-    window_mgr::show_capture_window(&app, session_id.as_deref());
+    window_mgr::show_capture_window(&app, session_id.as_deref()).await;
 }
 
 #[tauri::command]
@@ -631,11 +631,25 @@ mod tests {
 
     #[test]
     fn test_win32_virtual_screen_capture_and_window_detection() {
-        let session = capture::capture_virtual_screen("normal".to_string())
+        let session = capture::capture_virtual_screen("normal".to_string(), None)
             .expect("Win32 virtual screen capture should succeed");
         assert!(session.meta.width > 0 && session.meta.height > 0);
         assert!(!session.meta.monitors.is_empty());
         assert!(session.meta.primary_scale >= 1.0);
+        assert!(session.meta.cursor_x >= 0 && session.meta.cursor_x < session.meta.width as i32);
+        assert!(session.meta.cursor_y >= 0 && session.meta.cursor_y < session.meta.height as i32);
+        assert!(
+            !session.meta.windows.is_empty(),
+            "Smart window detection should find at least one visible window"
+        );
+        // Verify skip_hwnd filters only the specified HWND
+        let first_hwnd = session.meta.windows[0].hwnd;
+        let filtered = capture::capture_virtual_screen("normal".to_string(), Some(first_hwnd))
+            .expect("Filtered capture should succeed");
+        assert!(
+            filtered.meta.windows.iter().all(|w| w.hwnd != first_hwnd),
+            "skip_hwnd should exclude only the capture overlay HWND"
+        );
         assert_eq!(&session.bmp_bytes[..2], b"BM");
         assert_eq!(
             session.bmp_bytes.len(),
@@ -712,7 +726,7 @@ mod tests {
 
     #[test]
     fn test_offline_paddle_ocr_on_real_screen_capture() {
-        let session = capture::capture_virtual_screen("ocr".to_string())
+        let session = capture::capture_virtual_screen("ocr".to_string(), None)
             .expect("Capture screen for OCR test");
         let png_bytes = session.encode_png().expect("Encode PNG for OCR test");
         let ocr = ocr::OcrService::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
@@ -731,8 +745,43 @@ mod tests {
 
     #[test]
     fn test_wechat_ocr_detection_and_model_list() {
+        // Verify registry path cleaning and numeric version sorting
+        assert_eq!(
+            ocr::wechat::normalize_install_root(r#""D:\软件\Weixin""#),
+            Some(PathBuf::from(r"D:\软件\Weixin"))
+        );
+        assert_eq!(
+            ocr::wechat::normalize_install_root(r#""D:\软件\Weixin\Weixin.exe",0"#),
+            Some(PathBuf::from(r"D:\软件\Weixin"))
+        );
+        assert_eq!(
+            ocr::wechat::compare_version_paths(
+                std::path::Path::new("4.10.0.1"),
+                std::path::Path::new("4.2.0.53")
+            ),
+            std::cmp::Ordering::Greater
+        );
+
+        // Verify WeChat 4.x directory scan when mmmojo_64.dll is in version dir without co-located wxocr.dll
+        let tmp_root = std::env::temp_dir().join(format!("pintrans_wx_test_{}", uuid::Uuid::new_v4()));
+        let ver_old = tmp_root.join("4.1.0.10");
+        let ver_new = tmp_root.join("4.2.0.53");
+        std::fs::create_dir_all(&ver_old).unwrap();
+        std::fs::create_dir_all(&ver_new).unwrap();
+        std::fs::write(ver_old.join("mmmojo_64.dll"), b"old").unwrap();
+        std::fs::write(ver_new.join("mmmojo_64.dll"), b"new").unwrap();
+        let scanned = ocr::wechat::scan_wechat_v4_dir(&tmp_root).expect("should find newest 4.x dir");
+        assert_eq!(scanned.0, "4.2.0.53");
+        assert_eq!(scanned.1, ver_new.join("mmmojo_64.dll"));
+        assert!(scanned.2.is_none());
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
         let ocr = ocr::OcrService::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let _wc = ocr.detect_wechat();
+        let wc = ocr.detect_wechat();
+        println!(
+            "[TEST OK] WeChat OCR detection -> detected={}, version={:?}, ocr_path={:?}, mmmojo_path={:?}",
+            wc.detected, wc.version, wc.ocr_path, wc.mmmojo_path
+        );
         let models = model_mgr::list_models(&PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         assert_eq!(models.len(), 3);
         assert!(models[0].installed);

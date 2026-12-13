@@ -56,6 +56,7 @@ export interface DetectedWindow {
   y: number;
   width: number;
   height: number;
+  children?: DetectedWindow[];
 }
 
 export interface CaptureMetadata {
@@ -66,6 +67,8 @@ export interface CaptureMetadata {
   originX: number;
   originY: number;
   primaryScale: number;
+  cursorX?: number;
+  cursorY?: number;
   monitors: MonitorInfo[];
   windows: DetectedWindow[];
 }

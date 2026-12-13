@@ -111,6 +111,8 @@ pub struct DetectedWindow {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub children: Vec<DetectedWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +125,10 @@ pub struct CaptureMetadata {
     pub origin_x: i32,
     pub origin_y: i32,
     pub primary_scale: f64,
+    #[serde(default)]
+    pub cursor_x: i32,
+    #[serde(default)]
+    pub cursor_y: i32,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<DetectedWindow>,
 }
@@ -131,6 +137,8 @@ pub struct CaptureSession {
     pub meta: CaptureMetadata,
     /// Complete 24-bit top-down BGR BMP file (54-byte header + pixel data) ready for instant serving.
     pub bmp_bytes: Vec<u8>,
+    /// Tracks whether the capture overlay has already been uncloaked/revealed for this session.
+    pub revealed: bool,
 }
 
 impl CaptureSession {

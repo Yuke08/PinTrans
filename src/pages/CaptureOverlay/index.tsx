@@ -60,31 +60,111 @@ const HANDLES: Array<{ id: ResizeHandle; cls: string; cursor: string }> = [
 ];
 
 /**
+ * Finds the best smart-detected window or child pane at physical canvas coordinates `(px, py)`
+ * while strictly respecting top-level Z-order occlusion.
+ */
+function findDetectedWindowAt(
+  windows: DetectedWindow[],
+  px: number,
+  py: number,
+  preferParent: boolean
+): { target: DetectedWindow; parent: DetectedWindow; isChild: boolean } | null {
+  const top = windows.find(
+    (w) => px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height
+  );
+  if (!top) return null;
+
+  if (!preferParent && top.children && top.children.length > 0) {
+    const edgeMargin = 12;
+    const titleBarZone = 34;
+    const nearOuterEdge =
+      px - top.x < edgeMargin ||
+      top.x + top.width - px < edgeMargin ||
+      py - top.y < titleBarZone ||
+      top.y + top.height - py < edgeMargin;
+
+    if (!nearOuterEdge) {
+      let bestChild: DetectedWindow | null = null;
+      let bestArea = Number.POSITIVE_INFINITY;
+      for (const child of top.children) {
+        if (
+          px >= child.x &&
+          px <= child.x + child.width &&
+          py >= child.y &&
+          py <= child.y + child.height
+        ) {
+          const area = child.width * child.height;
+          if (area < bestArea) {
+            bestArea = area;
+            bestChild = child;
+          }
+        }
+      }
+      if (bestChild) {
+        return { target: bestChild, parent: top, isChild: true };
+      }
+    }
+  }
+
+  return { target: top, parent: top, isChild: false };
+}
+
+/**
+ * Waits for 2 animation frames (with a safety timeout) while the capture window is DWM-cloaked
+ * and logically visible, guaranteeing Blink + WebView2 DirectComposition has painted & committed
+ * the decoded screenshot before uncloaking.
+ */
+function waitForCommittedPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    const timer = window.setTimeout(finish, 120);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.clearTimeout(timer);
+        finish();
+      });
+    });
+  });
+}
+
+/**
  * 4 lightweight GPU-composited scrim strips surrounding a clear cutout rect.
  * Avoids the massive rasterization overhead of `box-shadow: 0 0 0 9999px` on 4K displays.
  */
-const HoleScrim: React.FC<{ rect: SelectionRect; bgClass: string }> = ({ rect, bgClass }) => {
+const HoleScrim: React.FC<{ rect: SelectionRect; bgClass: string; visible?: boolean }> = ({
+  rect,
+  bgClass,
+  visible = true,
+}) => {
   const x = Math.max(0, rect.x);
   const y = Math.max(0, rect.y);
   const w = Math.max(0, rect.w);
   const h = Math.max(0, rect.h);
+  const fadeCls = "transition-opacity duration-110 ease-out";
+  const opacity = visible ? 1 : 0;
   return (
     <>
       <div
-        className={`pointer-events-none fixed left-0 right-0 top-0 z-10 ${bgClass}`}
-        style={{ height: y }}
+        className={`pointer-events-none fixed left-0 right-0 top-0 z-10 ${bgClass} ${fadeCls}`}
+        style={{ height: y, opacity }}
       />
       <div
-        className={`pointer-events-none fixed bottom-0 left-0 right-0 z-10 ${bgClass}`}
-        style={{ top: y + h }}
+        className={`pointer-events-none fixed bottom-0 left-0 right-0 z-10 ${bgClass} ${fadeCls}`}
+        style={{ top: y + h, opacity }}
       />
       <div
-        className={`pointer-events-none fixed left-0 z-10 ${bgClass}`}
-        style={{ top: y, height: h, width: x }}
+        className={`pointer-events-none fixed left-0 z-10 ${bgClass} ${fadeCls}`}
+        style={{ top: y, height: h, width: x, opacity }}
       />
       <div
-        className={`pointer-events-none fixed right-0 z-10 ${bgClass}`}
-        style={{ top: y, height: h, left: x + w }}
+        className={`pointer-events-none fixed right-0 z-10 ${bgClass} ${fadeCls}`}
+        style={{ top: y, height: h, left: x + w, opacity }}
       />
     </>
   );
@@ -106,7 +186,9 @@ export const CaptureOverlay: React.FC = () => {
   const actionBusyRef = useRef(false);
   const textCommittedRef = useRef(false);
   const hoveredWinRef = useRef<DetectedWindow | null>(null);
-  const cursorRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const hoveredParentRef = useRef<DetectedWindow | null>(null);
+  const preferParentWinRef = useRef(false);
+  const cursorRef = useRef<{ x: number; y: number } | null>(null);
   const pixelColorRef = useRef<{ hex: string; rgb: string }>({
     hex: "#000000",
     rgb: "0, 0, 0",
@@ -115,6 +197,7 @@ export const CaptureOverlay: React.FC = () => {
 
   const [session, setSession] = useState<CaptureMetadata | null>(null);
   const [imageReady, setImageReady] = useState(false);
+  const [scrimRevealed, setScrimRevealed] = useState(false);
   const [viewport, setViewport] = useState<{ w: number; h: number }>({
     w: typeof window !== "undefined" ? window.innerWidth : 1920,
     h: typeof window !== "undefined" ? window.innerHeight : 1080,
@@ -160,6 +243,9 @@ export const CaptureOverlay: React.FC = () => {
 
   const clearOverlayState = useCallback(() => {
     hoveredWinRef.current = null;
+    hoveredParentRef.current = null;
+    preferParentWinRef.current = false;
+    cursorRef.current = null;
     if (magBoxRef.current) {
       magBoxRef.current.style.transform = "translate3d(-9999px, -9999px, 0)";
     }
@@ -193,6 +279,7 @@ export const CaptureOverlay: React.FC = () => {
       setSession(meta);
       clearOverlayState();
       setImageReady(false);
+      setScrimRevealed(false);
       actionBusyRef.current = false;
       revokeFallbackUrl();
 
@@ -232,13 +319,43 @@ export const CaptureOverlay: React.FC = () => {
 
         if (ok) {
           setImageReady(true);
+          // Immediately detect the window under the cursor on frame 0 (no mousemove required)
+          if (
+            useSettingsStore.getState().settings.smartWindowDetect &&
+            typeof meta.cursorX === "number" &&
+            typeof meta.cursorY === "number"
+          ) {
+            const initialHit = findDetectedWindowAt(
+              meta.windows,
+              meta.cursorX,
+              meta.cursorY,
+              false
+            );
+            hoveredWinRef.current = initialHit?.target ?? null;
+            hoveredParentRef.current = initialHit?.parent ?? null;
+            setHoveredWin(initialHit?.target ?? null);
+          }
         }
-        // Never gate notifyCaptureReady on requestAnimationFrame (rAF is paused on hidden WebView2 windows)
+
+        // Window is currently DWM-cloaked + logically visible, so rAF runs at full refresh rate.
+        // Wait 2 rAFs so Chromium finishes GPU upload & commits the frame BEFORE atomic uncloak.
+        await waitForCommittedPaint();
+        if (seq !== loadSeqRef.current) return;
+
         await notifyCaptureReady(meta.sessionId);
+        if (seq !== loadSeqRef.current) return;
+
+        // Smoothly fade in the dimming scrim right after uncloak for a seamless freeze-frame feel
+        requestAnimationFrame(() => {
+          if (seq === loadSeqRef.current) {
+            setScrimRevealed(true);
+          }
+        });
       } catch (err) {
         console.error("Failed to load capture image:", err);
         if (seq === loadSeqRef.current) {
           await notifyCaptureReady(meta.sessionId);
+          setScrimRevealed(true);
         }
       }
     },
@@ -281,6 +398,7 @@ export const CaptureOverlay: React.FC = () => {
         setSession(null);
         clearOverlayState();
         setImageReady(false);
+        setScrimRevealed(false);
         revokeFallbackUrl();
         if (bgImgRef.current) {
           bgImgRef.current.removeAttribute("src");
@@ -707,6 +825,16 @@ export const CaptureOverlay: React.FC = () => {
         void copyTextToClipboard(val)
           .then(() => flashToast(val))
           .catch((err) => flashToast(`Copy failed: ${String(err)}`));
+      } else if (e.key === "Tab" && !selection && session && settings.smartWindowDetect) {
+        e.preventDefault();
+        preferParentWinRef.current = !preferParentWinRef.current;
+        const pt = cursorRef.current
+          ? toCanvasCoords(cursorRef.current.x, cursorRef.current.y)
+          : { x: session.cursorX ?? 0, y: session.cursorY ?? 0 };
+        const hit = findDetectedWindowAt(session.windows, pt.x, pt.y, preferParentWinRef.current);
+        hoveredWinRef.current = hit?.target ?? null;
+        hoveredParentRef.current = hit?.parent ?? null;
+        setHoveredWin(hit?.target ?? null);
       } else if (e.key === "Shift" && !selection) {
         const next = !showRgbRef.current;
         showRgbRef.current = next;
@@ -735,6 +863,9 @@ export const CaptureOverlay: React.FC = () => {
     trResult,
     selectedOcrIds,
     selection,
+    session,
+    settings.smartWindowDetect,
+    toCanvasCoords,
     handleCopy,
     handlePin,
     handleSave,
@@ -906,14 +1037,24 @@ export const CaptureOverlay: React.FC = () => {
     }
 
     if (!selection && session && settings.smartWindowDetect) {
-      const hit =
-        session.windows.find(
-          (w) => pt.x >= w.x && pt.x <= w.x + w.width && pt.y >= w.y && pt.y <= w.y + w.height
-        ) ?? null;
-      if (hoveredWinRef.current?.hwnd !== hit?.hwnd) {
-        hoveredWinRef.current = hit;
-        setHoveredWin(hit);
+      const hit = findDetectedWindowAt(session.windows, pt.x, pt.y, preferParentWinRef.current);
+      const nextTarget = hit?.target ?? null;
+      const prev = hoveredWinRef.current;
+      if (
+        prev?.hwnd !== nextTarget?.hwnd ||
+        prev?.x !== nextTarget?.x ||
+        prev?.y !== nextTarget?.y ||
+        prev?.width !== nextTarget?.width ||
+        prev?.height !== nextTarget?.height
+      ) {
+        hoveredWinRef.current = nextTarget;
+        hoveredParentRef.current = hit?.parent ?? null;
+        setHoveredWin(nextTarget);
       }
+    } else if (!settings.smartWindowDetect && hoveredWinRef.current) {
+      hoveredWinRef.current = null;
+      hoveredParentRef.current = null;
+      setHoveredWin(null);
     }
   };
 
@@ -1026,7 +1167,7 @@ export const CaptureOverlay: React.FC = () => {
 
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden cursor-crosshair select-none bg-black"
+      className="relative h-screen w-screen overflow-hidden cursor-crosshair select-none bg-transparent"
       onMouseDown={onStageMouseDown}
       onMouseMove={onStageMouseMove}
       onMouseUp={onStageMouseUp}
@@ -1040,12 +1181,17 @@ export const CaptureOverlay: React.FC = () => {
         className="block h-full w-full"
       />
 
-      {/* Lightweight GPU-composited scrims */}
+      {/* Lightweight GPU-composited scrims (fade in smoothly right after atomic uncloak) */}
       {!activeRect && !detectRect && (
-        <div className="pointer-events-none fixed inset-0 z-10 bg-black/38" />
+        <div
+          className="pointer-events-none fixed inset-0 z-10 bg-black/38 transition-opacity duration-110 ease-out"
+          style={{ opacity: scrimRevealed ? 1 : 0 }}
+        />
       )}
-      {!activeRect && detectRect && <HoleScrim rect={detectRect} bgClass="bg-black/38" />}
-      {activeRect && <HoleScrim rect={activeRect} bgClass="bg-black/50" />}
+      {!activeRect && detectRect && (
+        <HoleScrim rect={detectRect} bgClass="bg-black/38" visible={scrimRevealed} />
+      )}
+      {activeRect && <HoleScrim rect={activeRect} bgClass="bg-black/50" visible={true} />}
 
       {/* Smart Window Detection Highlight */}
       {detectRect && (
@@ -1055,12 +1201,16 @@ export const CaptureOverlay: React.FC = () => {
             top: detectRect.y,
             width: detectRect.w,
             height: detectRect.h,
+            opacity: scrimRevealed ? 1 : 0,
           }}
-          className="pointer-events-none absolute z-15 border-2 border-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)]"
+          className="pointer-events-none fixed z-20 border-2 border-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(56,189,248,0.45)] transition-opacity duration-110 ease-out"
         >
           <div
-            className="mono absolute left-0 flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/40 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg"
-            style={{ top: detectRect.y < 36 ? 8 : -32 }}
+            className="mono absolute flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/50 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg"
+            style={{
+              left: detectRect.x < 8 ? 10 : 0,
+              top: detectRect.y < 38 ? 10 : -32,
+            }}
           >
             <Icon name="appWindow" size={13} className="text-[#60CDFF]" />
             <span className="max-w-[260px] truncate">{hoveredWin?.title}</span>
