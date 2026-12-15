@@ -14,8 +14,8 @@ use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::{
         Dwm::{
-            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND,
+            DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         },
         Gdi::ClientToScreen,
     },
@@ -96,6 +96,110 @@ unsafe fn client_to_outer_rect(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) -> (i
         }
     }
     (x, y, w as i32, h as i32)
+}
+
+/// Cloaks or uncloaks a window in Windows DWM.
+/// When cloaked (`true`), DWM suppresses all visual composition of the HWND (including WebView2
+/// DirectComposition child swapchains) while keeping the window logically visible so Chromium's
+/// compositor and `requestAnimationFrame` run at full frame rate before atomic uncloak.
+#[cfg(windows)]
+unsafe fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
+    let val: u32 = if cloaked { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAK,
+        &val as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
+/// Prepares the capture overlay as cloaked + logically visible at exact physical screen bounds so
+/// WebView2's GPU compositor wakes up and paints the decoded screenshot off-screen with zero flash.
+async fn prepare_cloaked_capture_window(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    bounds_changed: bool,
+) {
+    #[cfg(windows)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = win_clone.hwnd() {
+                unsafe {
+                    let hwnd = HWND(raw_hwnd.0);
+                    // Cloak BEFORE making visible so DWM never composites an unpainted/stale surface
+                    set_window_cloaked(hwnd, true);
+                    let flags = SWP_NOACTIVATE;
+                    let (ox, oy, ow, oh) = client_to_outer_rect(hwnd, x, y, w, h);
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, ow, oh, flags);
+                    if bounds_changed {
+                        let (ox2, oy2, ow2, oh2) = client_to_outer_rect(hwnd, x, y, w, h);
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, ox2, oy2, ow2, oh2, flags);
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, bounds_changed);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+
+    // Now wake Tauri/tao + WebView2 (IsVisible = TRUE) while DWMWA_CLOAK = 1 keeps it 100% invisible
+    let _ = win.show();
+}
+
+/// Atomically uncloaks a previously painted capture window after flushing DWM composition.
+async fn reveal_cloaked_capture_window(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    let _ = win.set_always_on_top(true);
+
+    #[cfg(windows)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = win_clone.hwnd() {
+                unsafe {
+                    let hwnd = HWND(raw_hwnd.0);
+                    let (ox, oy, ow, oh) = client_to_outer_rect(hwnd, x, y, w, h);
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, ow, oh, SWP_SHOWWINDOW);
+                    // Wait for DWM to latch WebView2's committed DirectComposition frame, then uncloak atomically
+                    let _ = DwmFlush();
+                    set_window_cloaked(hwnd, false);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        let _ = win.show();
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+
+    let _ = win.set_focus();
+    let wv: &tauri::Webview = win.as_ref();
+    let _ = wv.set_focus();
 }
 
 /// Moves and sizes a hidden window atomically in physical screen pixels on the main UI thread.
@@ -301,25 +405,40 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
     }
     let _guard = CapturingGuard { app: app.clone() };
 
-    let was_visible = app
+    let cap_win = app
         .get_webview_window("capture")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
+        .ok_or_else(|| "Pre-warmed capture window not found".to_string())?;
 
-    if let Some(cap_win) = app.get_webview_window("capture") {
-        if was_visible {
-            let _ = cap_win.hide();
+    let was_visible = cap_win.is_visible().unwrap_or(false);
+    let skip_hwnd: Option<isize> = {
+        #[cfg(windows)]
+        {
+            cap_win.hwnd().ok().map(|h| h.0 as isize)
         }
-    } else {
-        return Err("Pre-warmed capture window not found".to_string());
-    }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
 
     if was_visible {
-        // Brief async yield to ensure DWM has hidden our overlay before capturing desktop
+        #[cfg(windows)]
+        {
+            let win_clone = cap_win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(raw_hwnd) = win_clone.hwnd() {
+                    unsafe {
+                        set_window_cloaked(HWND(raw_hwnd.0), true);
+                    }
+                }
+            });
+        }
+        let _ = cap_win.hide();
+        // Brief async yield to ensure DWM has dropped our overlay before capturing desktop
         tokio::time::sleep(std::time::Duration::from_millis(18)).await;
     }
 
-    let session = tokio::task::spawn_blocking(move || capture_virtual_screen(mode))
+    let session = tokio::task::spawn_blocking(move || capture_virtual_screen(mode, skip_hwnd))
         .await
         .map_err(|e| format!("Capture worker panicked: {e}"))??;
 
@@ -339,53 +458,46 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
         changed
     };
 
-    if let Some(cap_win) = app.get_webview_window("capture") {
-        if bounds_changed {
-            set_window_physical_bounds_hidden(
-                app,
-                &cap_win,
-                meta.origin_x,
-                meta.origin_y,
-                meta.width,
-                meta.height,
-            );
-        }
-        let _ = app.emit_to("capture", "capture:ready", &meta);
+    // Cloak & wake WebView2 BEFORE emitting capture:ready so Chromium decodes, paints, and commits
+    // a real DirectComposition frame while 100% invisible (zero black/white/stale flash on reveal).
+    prepare_cloaked_capture_window(
+        app,
+        &cap_win,
+        meta.origin_x,
+        meta.origin_y,
+        meta.width,
+        meta.height,
+        bounds_changed,
+    )
+    .await;
 
-        // Safety watchdog: if frontend fails to ack within 250ms, show the overlay anyway
-        let app_fallback = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let still_same = {
-                let state = app_fallback.state::<AppState>();
-                let guard = state.capture.read();
-                guard
-                    .as_ref()
-                    .map(|s| s.meta.session_id == session_id)
-                    .unwrap_or(false)
-            };
-            if still_same {
-                let is_vis = app_fallback
-                    .get_webview_window("capture")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
-                if !is_vis {
-                    show_capture_window(&app_fallback, Some(&session_id));
-                }
-            }
-        });
-    } else {
-        return Err("Pre-warmed capture window not found".to_string());
-    }
+    let _ = app.emit_to("capture", "capture:ready", &meta);
+
+    // Safety watchdog: if frontend fails to ack within 450ms, uncloak the overlay anyway
+    let app_fallback = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let needs_reveal = {
+            let state = app_fallback.state::<AppState>();
+            let guard = state.capture.read();
+            guard
+                .as_ref()
+                .map(|s| s.meta.session_id == session_id && !s.revealed)
+                .unwrap_or(false)
+        };
+        if needs_reveal {
+            show_capture_window(&app_fallback, Some(&session_id)).await;
+        }
+    });
 
     Ok(())
 }
 
-pub fn show_capture_window(app: &AppHandle, expected_session_id: Option<&str>) {
+pub async fn show_capture_window(app: &AppHandle, expected_session_id: Option<&str>) {
     let bounds = {
         let state = app.state::<AppState>();
-        let guard = state.capture.read();
-        let Some(session) = guard.as_ref() else {
+        let mut guard = state.capture.write();
+        let Some(session) = guard.as_mut() else {
             return;
         };
         if let Some(expected) = expected_session_id {
@@ -393,6 +505,10 @@ pub fn show_capture_window(app: &AppHandle, expected_session_id: Option<&str>) {
                 return;
             }
         }
+        if session.revealed {
+            return;
+        }
+        session.revealed = true;
         (
             session.meta.origin_x,
             session.meta.origin_y,
@@ -404,7 +520,7 @@ pub fn show_capture_window(app: &AppHandle, expected_session_id: Option<&str>) {
     let (origin_x, origin_y, width, height) = bounds;
 
     if let Some(cap_win) = app.get_webview_window("capture") {
-        activate_window_topmost(app, &cap_win, origin_x, origin_y, width, height);
+        reveal_cloaked_capture_window(app, &cap_win, origin_x, origin_y, width, height).await;
     }
 }
 
@@ -417,6 +533,18 @@ pub fn dismiss_capture(app: &AppHandle) {
     }
 
     if let Some(cap_win) = app.get_webview_window("capture") {
+        #[cfg(windows)]
+        {
+            let win_clone = cap_win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(raw_hwnd) = win_clone.hwnd() {
+                    unsafe {
+                        // Cloak first for single-vsync instant disappear, then hide
+                        set_window_cloaked(HWND(raw_hwnd.0), true);
+                    }
+                }
+            });
+        }
         let _ = cap_win.hide();
         #[cfg(windows)]
         {

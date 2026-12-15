@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, RECT},
+    Foundation::{BOOL, COLORREF, HWND, LPARAM, POINT, RECT},
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::{
@@ -15,17 +15,18 @@ use windows::Win32::{
             SRCCOPY,
         },
     },
-    System::Threading::GetCurrentProcessId,
     UI::{
         HiDpi::{
             GetDpiForMonitor, SetProcessDpiAwarenessContext,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
         },
         WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes,
+            GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            IsIconic, IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
             MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT,
         },
     },
 };
@@ -148,20 +149,23 @@ pub fn get_virtual_screen_bounds() -> Option<(i32, i32, u32, u32)> {
     }
 }
 
-pub fn capture_virtual_screen(mode: String) -> Result<CaptureSession, String> {
+pub fn capture_virtual_screen(
+    mode: String,
+    skip_hwnd: Option<isize>,
+) -> Result<CaptureSession, String> {
     #[cfg(windows)]
     {
-        capture_windows(mode)
+        capture_windows(mode, skip_hwnd)
     }
     #[cfg(not(windows))]
     {
-        let _ = mode;
+        let _ = (mode, skip_hwnd);
         Err("PinTrans capture is only supported on Windows 10/11".to_string())
     }
 }
 
 #[cfg(windows)]
-fn capture_windows(mode: String) -> Result<CaptureSession, String> {
+fn capture_windows(mode: String, skip_hwnd: Option<isize>) -> Result<CaptureSession, String> {
     unsafe {
         // Ensure physical-pixel coordinates across mixed-DPI monitors (harmless if already set)
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -251,7 +255,11 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
             .find(|m| m.is_primary)
             .map(|m| m.scale_factor)
             .unwrap_or(1.0);
-        let windows = enumerate_visible_windows(origin_x, origin_y, width, height);
+        let mut cursor_pt = POINT { x: origin_x, y: origin_y };
+        let _ = GetCursorPos(&mut cursor_pt);
+        let cursor_x = (cursor_pt.x - origin_x).clamp(0, width.saturating_sub(1));
+        let cursor_y = (cursor_pt.y - origin_y).clamp(0, height.saturating_sub(1));
+        let windows = enumerate_visible_windows(origin_x, origin_y, width, height, skip_hwnd);
 
         Ok(CaptureSession {
             meta: CaptureMetadata {
@@ -262,10 +270,13 @@ fn capture_windows(mode: String) -> Result<CaptureSession, String> {
                 origin_x,
                 origin_y,
                 primary_scale,
+                cursor_x,
+                cursor_y,
                 monitors,
                 windows,
             },
             bmp_bytes: bmp,
+            revealed: false,
         })
     }
 }
@@ -328,14 +339,93 @@ fn enumerate_visible_windows(
     origin_y: i32,
     screen_w: i32,
     screen_h: i32,
+    skip_hwnd: Option<isize>,
 ) -> Vec<DetectedWindow> {
     struct WinCtx {
         origin_x: i32,
         origin_y: i32,
         screen_w: i32,
         screen_h: i32,
-        self_pid: u32,
+        skip_hwnd: Option<isize>,
         list: Vec<DetectedWindow>,
+    }
+
+    struct ChildCtx {
+        origin_x: i32,
+        origin_y: i32,
+        parent_l: i32,
+        parent_t: i32,
+        parent_r: i32,
+        parent_b: i32,
+        parent_w: i32,
+        parent_h: i32,
+        parent_title: String,
+        list: Vec<DetectedWindow>,
+    }
+
+    unsafe extern "system" fn child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut ChildCtx);
+        if ctx.list.len() >= 48 || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+
+        let left = (rect.left - ctx.origin_x).clamp(ctx.parent_l, ctx.parent_r);
+        let top = (rect.top - ctx.origin_y).clamp(ctx.parent_t, ctx.parent_b);
+        let right = (rect.right - ctx.origin_x).clamp(ctx.parent_l, ctx.parent_r);
+        let bottom = (rect.bottom - ctx.origin_y).clamp(ctx.parent_t, ctx.parent_b);
+        let w = right - left;
+        let h = bottom - top;
+
+        // Skip tiny controls or child rects nearly identical to the parent frame
+        if w < 32 || h < 32 {
+            return BOOL(1);
+        }
+        if w >= ctx.parent_w.saturating_sub(8) && h >= ctx.parent_h.saturating_sub(8) {
+            return BOOL(1);
+        }
+
+        // Deduplicate overlapping child bounds with identical geometry
+        if ctx.list.iter().any(|c| {
+            (c.x - left).abs() <= 2
+                && (c.y - top).abs() <= 2
+                && (c.width as i32 - w).abs() <= 2
+                && (c.height as i32 - h).abs() <= 2
+        }) {
+            return BOOL(1);
+        }
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        let raw_title = if title_len > 0 {
+            let mut buf = vec![0u16; (title_len + 1) as usize];
+            let got = GetWindowTextW(hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..got as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else {
+            ctx.parent_title.clone()
+        };
+
+        ctx.list.push(DetectedWindow {
+            hwnd: hwnd.0 as isize,
+            title,
+            x: left,
+            y: top,
+            width: w as u32,
+            height: h as u32,
+            children: Vec::new(),
+        });
+
+        BOOL(1)
     }
 
     unsafe extern "system" fn win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -345,10 +435,8 @@ fn enumerate_visible_windows(
             return BOOL(1);
         }
 
-        // Skip our own PinTrans windows
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == ctx.self_pid {
+        // Skip ONLY the capture overlay itself (allow detecting PinTrans Settings & active Pin windows)
+        if ctx.skip_hwnd == Some(hwnd.0 as isize) {
             return BOOL(1);
         }
 
@@ -364,17 +452,50 @@ fn enumerate_visible_windows(
             return BOOL(1);
         }
 
-        // Skip shell desktop classes
-        let mut class_buf = [0u16; 64];
-        let class_len = GetClassNameW(hwnd, &mut class_buf);
-        if class_len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow"
-            ) {
+        // Filter click-through overlays, invisible alpha=0 layered windows, and non-activating floating IME bars
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut cr_key = COLORREF(0);
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut cr_key),
+                Some(&mut alpha),
+                Some(&mut flags),
+            )
+            .is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 0
+            {
                 return BOOL(1);
             }
+        }
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+            return BOOL(1);
+        }
+
+        // Skip desktop wallpaper/backdrop shell classes (keep Shell_TrayWnd taskbar detectable!)
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Windows.UI.Core.CoreWindow"
+                | "EdgeUiInputTopWndClass"
+                | "Shell_Dim"
+                | "ThumbnailDeviceHelperWnd"
+        ) {
+            return BOOL(1);
         }
 
         // Prefer DWM extended frame bounds for crisp Win11 borderless-shadow accuracy
@@ -397,22 +518,51 @@ fn enumerate_visible_windows(
         let w = right - left;
         let h = bottom - top;
 
-        if w < 48 || h < 48 {
+        if w < 36 || h < 36 {
             return BOOL(1);
         }
 
         let title_len = GetWindowTextLengthW(hwnd);
-        let title = if title_len > 0 {
+        let raw_title = if title_len > 0 {
             let mut buf = vec![0u16; (title_len + 1) as usize];
             let got = GetWindowTextW(hwnd, &mut buf);
             String::from_utf16_lossy(&buf[..got as usize])
+                .trim()
+                .to_string()
         } else {
             String::new()
         };
 
-        if title.is_empty() {
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else if class_name == "Shell_TrayWnd" || class_name == "Shell_SecondaryTrayWnd" {
+            "任务栏".to_string()
+        } else if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            // Skip untitled tool/helper windows
             return BOOL(1);
-        }
+        } else if !class_name.is_empty() {
+            class_name.clone()
+        } else {
+            return BOOL(1);
+        };
+
+        let mut child_ctx = ChildCtx {
+            origin_x: ctx.origin_x,
+            origin_y: ctx.origin_y,
+            parent_l: left,
+            parent_t: top,
+            parent_r: right,
+            parent_b: bottom,
+            parent_w: w,
+            parent_h: h,
+            parent_title: title.clone(),
+            list: Vec::new(),
+        };
+        let _ = EnumChildWindows(
+            hwnd,
+            Some(child_cb),
+            LPARAM(&mut child_ctx as *mut _ as isize),
+        );
 
         ctx.list.push(DetectedWindow {
             hwnd: hwnd.0 as isize,
@@ -421,6 +571,7 @@ fn enumerate_visible_windows(
             y: top,
             width: w as u32,
             height: h as u32,
+            children: child_ctx.list,
         });
 
         BOOL(1)
@@ -431,7 +582,7 @@ fn enumerate_visible_windows(
         origin_y,
         screen_w,
         screen_h,
-        self_pid: unsafe { GetCurrentProcessId() },
+        skip_hwnd,
         list: Vec::new(),
     };
 
