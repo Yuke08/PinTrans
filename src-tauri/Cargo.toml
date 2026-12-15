@@ -8,7 +8,7 @@ edition = "2021"
 
 [lib]
 name = "pintrans_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -51,6 +51,9 @@ arboard = "3"
 
 [dev-dependencies]
 arboard = "3"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 panic = "abort"
