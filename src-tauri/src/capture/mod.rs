@@ -10,9 +10,9 @@ use windows::Win32::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-            EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
-            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO,
-            SRCCOPY,
+            EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
+            SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR,
+            MONITORINFO, MONITOR_DEFAULTTONULL, SRCCOPY,
         },
     },
     UI::{
@@ -146,6 +146,21 @@ pub fn get_virtual_screen_bounds() -> Option<(i32, i32, u32, u32)> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// Checks whether a physical screen point `(x, y)` lies inside any currently connected monitor.
+pub fn is_point_on_any_monitor(x: i32, y: i32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        !hmon.is_invalid()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        true
     }
 }
 

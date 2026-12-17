@@ -910,6 +910,57 @@ pub fn close_pin_window(app: &AppHandle, id: &str) {
     }
 }
 
+pub fn restore_settings_window_position(app: &AppHandle, win: &WebviewWindow) {
+    let saved_pos = {
+        let state = app.state::<AppState>();
+        let pos = state.settings.read().settings_window_pos;
+        pos
+    };
+    let Some((x, y)) = saved_pos else {
+        return;
+    };
+    // Probe a point near the top-left titlebar (+80, +30) to verify the monitor is still attached
+    if !crate::capture::is_point_on_any_monitor(x + 80, y + 30) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = win_clone.hwnd() {
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+                    let _ = SetWindowPos(
+                        HWND(raw_hwnd.0),
+                        HWND::default(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+pub fn persist_settings_window_position(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let live_pos = *state.settings_last_pos.read();
+    if let Some((x, y)) = live_pos {
+        let mut settings = state.settings.write();
+        if settings.settings_window_pos != Some((x, y)) {
+            settings.settings_window_pos = Some((x, y));
+            let _ = settings.save();
+        }
+    }
+}
+
 pub fn open_settings_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
@@ -919,6 +970,7 @@ pub fn open_settings_window(app: &AppHandle) {
 }
 
 pub fn quit_cleanly(app: &AppHandle) {
+    persist_settings_window_position(app);
     for (_label, win) in app.webview_windows() {
         let _ = win.destroy();
     }

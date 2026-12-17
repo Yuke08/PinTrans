@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
-import { save } from "@tauri-apps/plugin-dialog";
 import { Icon } from "@/components/Icons";
 import { renderTranslatedFromPngBytes } from "@/components/InPlaceTranslateView";
 import { OcrSelectableLayer } from "@/components/OcrSelectableLayer";
@@ -10,12 +9,14 @@ import {
   closePin,
   copyImageToClipboard,
   copyTextToClipboard,
+  formatLocalSaveFilename,
   getPinImageBytes,
   getPinImageUrl,
   getPinMeta,
   isTauri,
   notifyPinFrameReady,
   notifyPinStandbyReady,
+  pickSaveImagePath,
   runPinOcr,
   runPinTranslate,
   saveImageToFile,
@@ -58,10 +59,10 @@ export const PinWindow: React.FC = () => {
   const zoomTargetRef = useRef(100);
   const zoomRunningRef = useRef(false);
 
-  const flashHud = useCallback((text: string) => {
+  const flashHud = useCallback((text: string, durationMs = 1350) => {
     setHudText(text);
     if (hudTimer.current) window.clearTimeout(hudTimer.current);
-    hudTimer.current = window.setTimeout(() => setHudText(null), 1150);
+    hudTimer.current = window.setTimeout(() => setHudText(null), durationMs);
   }, []);
 
   const revokeBlobUrls = useCallback(() => {
@@ -279,18 +280,26 @@ export const PinWindow: React.FC = () => {
     try {
       const bytes = await ensureBytes(showTranslated && meta?.hasTranslated ? "translated" : "original");
       if (!bytes) return;
+      let anchor: { x: number; y: number } | undefined;
       if (isTauri()) {
-        await getCurrentWindow().setAlwaysOnTop(false);
+        const win = getCurrentWindow();
+        try {
+          const [pos, size] = await Promise.all([win.outerPosition(), win.outerSize()]);
+          anchor = {
+            x: pos.x + Math.round(size.width / 2),
+            y: pos.y + Math.round(size.height / 2),
+          };
+        } catch {
+          // Best-effort monitor anchor
+        }
+        await win.setAlwaysOnTop(false);
       }
-      const path = await save({
-        defaultPath: `PinTrans_Pin_${Date.now()}.png`,
-        filters: [{ name: "PNG Image", extensions: ["png"] }],
-      });
+      const path = await pickSaveImagePath(formatLocalSaveFilename("PinTrans_Pin"), anchor);
       if (!path) return;
       await saveImageToFile(path, bytes);
       flashHud(t("pinSaved"));
     } catch (err) {
-      flashHud(`Save failed: ${String(err)}`);
+      flashHud(`Save failed: ${String(err)}`, 2800);
     } finally {
       if (isTauri()) {
         void getCurrentWindow().setAlwaysOnTop(true);
@@ -311,15 +320,19 @@ export const PinWindow: React.FC = () => {
       const res = await runPinOcr(pinId, "ch");
       setOcrResult(res);
       setSelectedOcrIds(new Set());
-      flashHud(
-        res.rawLines.length > 0
-          ? settings.language === "zh-CN"
-            ? `OCR · ${res.rawLines.length} 处 (${res.elapsedMs}ms)`
-            : `OCR · ${res.rawLines.length} lines (${res.elapsedMs}ms)`
-          : settings.language === "zh-CN"
-          ? "未检测到文字"
-          : "No text detected"
-      );
+      if (res.fallbackNotice) {
+        flashHud(res.fallbackNotice, 3400);
+      } else {
+        flashHud(
+          res.rawLines.length > 0
+            ? settings.language === "zh-CN"
+              ? `${res.engineUsed || "OCR"} · ${res.rawLines.length} 处 (${res.elapsedMs}ms)`
+              : `${res.engineUsed || "OCR"} · ${res.rawLines.length} lines (${res.elapsedMs}ms)`
+            : settings.language === "zh-CN"
+            ? "未检测到文字"
+            : "No text detected"
+        );
+      }
     } catch (err) {
       flashHud(`OCR Error: ${String(err)}`);
     } finally {

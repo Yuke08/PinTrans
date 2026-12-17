@@ -511,3 +511,378 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 pub fn save_png_to_file(path: &str, png_bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, png_bytes).map_err(|e| format!("Save file failed: {e}"))
 }
+
+/// Resolves a safe default directory for Save As dialogs (never falls back to C:\Windows\System32).
+pub fn resolve_default_save_dir(app: &AppHandle, last_save_dir: Option<&str>) -> std::path::PathBuf {
+    let is_safe_dir = |p: &std::path::Path| -> bool {
+        if !p.is_dir() {
+            return false;
+        }
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        !lower.contains("\\windows\\system32") && !lower.contains("\\windows\\syswow64")
+    };
+
+    if let Some(last) = last_save_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(last);
+        if is_safe_dir(&p) {
+            return p;
+        }
+    }
+
+    if let Ok(pics) = app.path().picture_dir() {
+        if is_safe_dir(&pics) {
+            return pics;
+        }
+    }
+
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let base = std::path::PathBuf::from(profile);
+        for sub in ["Pictures", "Desktop"] {
+            let candidate = base.join(sub);
+            if is_safe_dir(&candidate) {
+                return candidate;
+            }
+        }
+        if is_safe_dir(&base) {
+            return base;
+        }
+    }
+
+    if let Ok(desktop) = app.path().desktop_dir() {
+        if is_safe_dir(&desktop) {
+            return desktop;
+        }
+    }
+
+    std::env::temp_dir()
+}
+
+/// Opens a native PNG Save File dialog anchored to the monitor containing `anchor_pos` (physical screen coords)
+/// so multi-monitor workflows on secondary displays never jump back to the primary monitor.
+pub async fn pick_save_png_path(
+    app: &AppHandle,
+    default_dir: std::path::PathBuf,
+    file_name: String,
+    anchor_pos: Option<(i32, i32)>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    #[cfg(windows)]
+    {
+        let app_clone = app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+
+        // Create a tiny hidden top-level owner HWND at (ax, ay) so Windows IFileSaveDialog
+        // centers itself on the active monitor instead of the primary monitor.
+        let owner_raw: Option<isize> = if let Some((ax, ay)) = anchor_pos {
+            let (htx, hrx) = tokio::sync::oneshot::channel::<Option<isize>>();
+            let _ = app.run_on_main_thread(move || {
+                let raw = unsafe {
+                    let class_name: [u16; 7] = [
+                        b'S' as u16,
+                        b'T' as u16,
+                        b'A' as u16,
+                        b'T' as u16,
+                        b'I' as u16,
+                        b'C' as u16,
+                        0,
+                    ];
+                    let empty: [u16; 1] = [0];
+                    // WS_POPUP = 0x80000000, WS_EX_TOOLWINDOW = 0x00000080 (invisible, no taskbar)
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0x0000_0080),
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(empty.as_ptr()),
+                        WINDOW_STYLE(0x8000_0000),
+                        ax,
+                        ay,
+                        1,
+                        1,
+                        HWND::default(),
+                        HMENU::default(),
+                        HINSTANCE::default(),
+                        None,
+                    )
+                    .ok()
+                    .map(|h| h.0 as isize)
+                };
+                let _ = htx.send(raw);
+            });
+            hrx.await.ok().flatten()
+        } else {
+            None
+        };
+
+        struct AnchorWindowHandle(isize);
+        impl raw_window_handle::HasWindowHandle for AnchorWindowHandle {
+            fn window_handle(
+                &self,
+            ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+                let nz = std::num::NonZeroIsize::new(self.0)
+                    .ok_or(raw_window_handle::HandleError::Unavailable)?;
+                let raw = raw_window_handle::RawWindowHandle::Win32(
+                    raw_window_handle::Win32WindowHandle::new(nz),
+                );
+                Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+            }
+        }
+        impl raw_window_handle::HasDisplayHandle for AnchorWindowHandle {
+            fn display_handle(
+                &self,
+            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+                let raw = raw_window_handle::RawDisplayHandle::Windows(
+                    raw_window_handle::WindowsDisplayHandle::new(),
+                );
+                Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(raw) })
+            }
+        }
+
+        let mut builder = app_clone
+            .dialog()
+            .file()
+            .set_directory(default_dir)
+            .set_file_name(&file_name)
+            .add_filter("PNG Image", &["png"]);
+
+        if let Some(hwnd_val) = owner_raw {
+            let anchor = AnchorWindowHandle(hwnd_val);
+            builder = builder.set_parent(&anchor);
+        }
+
+        let app_cleanup = app.clone();
+        builder.save_file(move |picked| {
+            if let Some(hwnd_val) = owner_raw {
+                let _ = app_cleanup.run_on_main_thread(move || unsafe {
+                    let _ = DestroyWindow(HWND(hwnd_val as *mut _));
+                });
+            }
+            let out = picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().to_string()));
+            let _ = tx.send(out);
+        });
+
+        rx.await.map_err(|e| format!("Save dialog cancelled unexpectedly: {e}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = anchor_pos;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        app.dialog()
+            .file()
+            .set_directory(default_dir)
+            .set_file_name(&file_name)
+            .add_filter("PNG Image", &["png"])
+            .save_file(move |picked| {
+                let out =
+                    picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().to_string()));
+                let _ = tx.send(out);
+            });
+        rx.await.map_err(|e| format!("Save dialog cancelled unexpectedly: {e}"))
+    }
+}
+
+/// Direct, reliable Windows HKCU Run autostart manager.
+/// Targets HKCU\Software\Microsoft\Windows\CurrentVersion\Run so current-user installs
+/// never fail silently trying HKLM or ignoring errors.
+pub mod autostart {
+    pub const APP_VALUE_NAME: &str = "PinTrans";
+
+    #[cfg(windows)]
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    #[cfg(windows)]
+    const STARTUP_APPROVED_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    #[cfg(windows)]
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR},
+            System::Registry::{
+                RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+                RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY,
+                REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+            },
+        },
+    };
+
+    #[cfg(windows)]
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(windows)]
+    pub fn write_hkcu_run_value(value_name: &str, command: &str) -> Result<(), String> {
+        let subkey_w = to_wide(RUN_SUBKEY);
+        let name_w = to_wide(value_name);
+        let cmd_w = to_wide(command);
+        let cmd_bytes = unsafe {
+            std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2)
+        };
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            let err = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if err != WIN32_ERROR(0) {
+                return Err(format!("无法打开开机自启注册表项 (Win32 error {})", err.0));
+            }
+            let set_err = RegSetValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                0,
+                REG_SZ,
+                Some(cmd_bytes),
+            );
+            let _ = RegCloseKey(hkey);
+            if set_err != WIN32_ERROR(0) {
+                return Err(format!("写入开机自启注册表项失败 (Win32 error {})", set_err.0));
+            }
+
+            // Ensure Windows Task Manager StartupApproved override is enabled if present
+            let approved_w = to_wide(STARTUP_APPROVED_SUBKEY);
+            let mut ahkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(approved_w.as_ptr()),
+                0,
+                KEY_WRITE,
+                &mut ahkey,
+            ) == WIN32_ERROR(0)
+            {
+                let enabled_val: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let _ = RegSetValueExW(
+                    ahkey,
+                    PCWSTR(name_w.as_ptr()),
+                    0,
+                    REG_BINARY,
+                    Some(&enabled_val),
+                );
+                let _ = RegCloseKey(ahkey);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn read_hkcu_run_value(value_name: &str) -> Option<String> {
+        let subkey_w = to_wide(RUN_SUBKEY);
+        let name_w = to_wide(value_name);
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            ) != WIN32_ERROR(0)
+            {
+                return None;
+            }
+            let mut value_type = REG_VALUE_TYPE::default();
+            let mut byte_len: u32 = 0;
+            let q1 = RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut value_type),
+                None,
+                Some(&mut byte_len),
+            );
+            if q1 != WIN32_ERROR(0)
+                || byte_len < 2
+                || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+            {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+            let mut read_len = (buf.len() * 2) as u32;
+            let q2 = RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut read_len),
+            );
+            let _ = RegCloseKey(hkey);
+            if q2 != WIN32_ERROR(0) {
+                return None;
+            }
+            let u16_len = (read_len as usize / 2).min(buf.len());
+            let slice = &buf[..u16_len];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let val = String::from_utf16_lossy(&slice[..end]);
+            (!val.trim().is_empty()).then_some(val)
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn delete_hkcu_run_value(value_name: &str) -> Result<(), String> {
+        let subkey_w = to_wide(RUN_SUBKEY);
+        let name_w = to_wide(value_name);
+        unsafe {
+            let mut hkey = HKEY::default();
+            let open_err = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if open_err == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if open_err != WIN32_ERROR(0) {
+                return Err(format!("无法打开开机自启注册表项 (Win32 error {})", open_err.0));
+            }
+            let del_err = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            let _ = RegCloseKey(hkey);
+            if del_err != WIN32_ERROR(0) && del_err != ERROR_FILE_NOT_FOUND {
+                return Err(format!("移除开机自启注册表项失败 (Win32 error {})", del_err.0));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_autostart(enabled: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if enabled {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("无法获取程序路径: {e}"))?;
+                let cmd = format!("\"{}\" --minimized", exe.display());
+                write_hkcu_run_value(APP_VALUE_NAME, &cmd)
+            } else {
+                delete_hkcu_run_value(APP_VALUE_NAME)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Ok(())
+        }
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        #[cfg(windows)]
+        {
+            read_hkcu_run_value(APP_VALUE_NAME).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}

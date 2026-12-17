@@ -40,12 +40,12 @@ impl OcrService {
             let status = self.detect_wechat();
             if !status.detected {
                 fallback_notice = Some(
-                    "未检测到本机 WeChatOCR，已自动降级使用内置 PaddleOCR".to_string(),
+                    "WeChatOCR 不可用（未检测到组件），已降级为 PaddleOCR".to_string(),
                 );
             } else {
-                // WeChat C ABI bridge is optional enhancement; gracefully fall back so OCR never breaks
+                // WeChat C ABI bridge is not yet active; explicitly inform the user of fallback to PaddleOCR
                 fallback_notice = Some(format!(
-                    "已探测到 {}，当前稳定推理已无感使用内置 PaddleOCR (ch_PP-OCRv4)",
+                    "已探测到 {}，但 WeChatOCR 运行桥暂不可用，已降级为内置 PaddleOCR",
                     status.version.unwrap_or_else(|| "WeChatOCR".to_string())
                 ));
             }

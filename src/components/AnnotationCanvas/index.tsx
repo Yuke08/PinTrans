@@ -114,11 +114,27 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = React.memo(({
 
         if (item.type === "mosaic") {
           const blocks = mosaicCache.get(item.id) ?? [];
+          const mx = item.w < 0 ? item.x + item.w : item.x;
+          const my = item.h < 0 ? item.y + item.h : item.y;
+          const mw = Math.abs(item.w);
+          const mh = Math.abs(item.h);
+          const isDraft = draft?.id === item.id;
           return (
             <g key={item.id}>
               {blocks.map((b, idx) => (
                 <rect key={idx} x={b.x} y={b.y} width={b.w} height={b.h} fill={b.fill} />
               ))}
+              {isDraft && mw > 2 && mh > 2 && (
+                <rect
+                  x={mx}
+                  y={my}
+                  width={mw}
+                  height={mh}
+                  stroke="#38BDF8"
+                  strokeWidth={1.5}
+                  strokeDasharray="4 3"
+                />
+              )}
             </g>
           );
         }
@@ -132,8 +148,9 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = React.memo(({
               fill={item.color}
               fontSize={item.fontSize}
               fontWeight={600}
+              dominantBaseline="hanging"
               fontFamily="Segoe UI, Microsoft YaHei UI, sans-serif"
-              style={{ paintOrder: "stroke", stroke: "rgba(0,0,0,0.5)", strokeWidth: 2.5 }}
+              style={{ paintOrder: "stroke", stroke: "rgba(0,0,0,0.55)", strokeWidth: 2.5 }}
             >
               {item.text}
             </text>
@@ -155,10 +172,11 @@ interface MosaicBlock {
 }
 
 /**
- * Samples ONLY the mosaic bounding box via a tiny offscreen canvas so the main capture image
- * stays GPU-accelerated with zero full-screen software readbacks.
+ * Samples ONLY the mosaic bounding box via a tiny offscreen canvas and computes true
+ * area-averaged RGB blocks so ClearType text strokes are cleanly redacted without
+ * single-pixel color-fringe glitches.
  */
-function buildMosaicBlocksFast(
+export function buildMosaicBlocksFast(
   source: CaptureImageSource | null,
   selection: SelectionRect,
   x: number,
@@ -169,7 +187,7 @@ function buildMosaicBlocksFast(
 ): MosaicBlock[] {
   const blocks: MosaicBlock[] = [];
   if (w < 2 || h < 2) return blocks;
-  const step = Math.max(8, blockSize);
+  const step = Math.max(12, Math.round(blockSize));
   const { w: srcW, h: srcH } = getSourceDims(source);
 
   let imgData: ImageData | null = null;
@@ -183,6 +201,7 @@ function buildMosaicBlocksFast(
     rh = Math.max(1, Math.min(srcH - ry, Math.ceil(h)));
     const scratchCtx = getMosaicScratchContext(rw, rh);
     if (scratchCtx) {
+      scratchCtx.clearRect(0, 0, rw, rh);
       scratchCtx.drawImage(source, rx, ry, rw, rh, 0, 0, rw, rh);
       imgData = scratchCtx.getImageData(0, 0, rw, rh);
     }
@@ -194,10 +213,28 @@ function buildMosaicBlocksFast(
       const bh = Math.min(step, y + h - by);
       let fill = "#475569";
       if (imgData) {
-        const lx = Math.min(rw - 1, Math.max(0, Math.floor(bx - x + bw / 2)));
-        const ly = Math.min(rh - 1, Math.max(0, Math.floor(by - y + bh / 2)));
-        const offset = (ly * rw + lx) * 4;
-        fill = `rgb(${imgData.data[offset]},${imgData.data[offset + 1]},${imgData.data[offset + 2]})`;
+        const lx0 = Math.max(0, Math.min(rw - 1, Math.floor(bx - x)));
+        const ly0 = Math.max(0, Math.min(rh - 1, Math.floor(by - y)));
+        const lx1 = Math.max(lx0 + 1, Math.min(rw, Math.ceil(bx - x + bw)));
+        const ly1 = Math.max(ly0 + 1, Math.min(rh, Math.ceil(by - y + bh)));
+        const data = imgData.data;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let count = 0;
+        for (let py = ly0; py < ly1; py++) {
+          let rowOff = (py * rw + lx0) * 4;
+          for (let px = lx0; px < lx1; px++) {
+            sumR += data[rowOff];
+            sumG += data[rowOff + 1];
+            sumB += data[rowOff + 2];
+            count++;
+            rowOff += 4;
+          }
+        }
+        if (count > 0) {
+          fill = `rgb(${Math.round(sumR / count)},${Math.round(sumG / count)},${Math.round(sumB / count)})`;
+        }
       }
       blocks.push({ x: bx, y: by, w: bw + 0.6, h: bh + 0.6, fill });
     }
@@ -274,8 +311,9 @@ export async function exportSelectionPng(
       ctx.fill();
     } else if (item.type === "text") {
       ctx.font = `600 ${item.fontSize}px "Segoe UI", "Microsoft YaHei UI", sans-serif`;
+      ctx.textBaseline = "top";
       ctx.lineWidth = 2.5;
-      ctx.strokeStyle = "rgba(0,0,0,0.5)";
+      ctx.strokeStyle = "rgba(0,0,0,0.55)";
       ctx.strokeText(item.text, item.x, item.y);
       ctx.fillStyle = item.color;
       ctx.fillText(item.text, item.x, item.y);

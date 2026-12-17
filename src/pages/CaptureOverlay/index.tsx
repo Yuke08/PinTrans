@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { save } from "@tauri-apps/plugin-dialog";
 import { Icon } from "@/components/Icons";
 import { AnnotationCanvas, exportSelectionPng } from "@/components/AnnotationCanvas";
 import {
@@ -17,11 +16,13 @@ import {
   createPin,
   createPinFromCapture,
   dismissCapture,
+  formatLocalSaveFilename,
   getCaptureImageBytes,
   getCaptureImageUrl,
   getCaptureSession,
   isTauri,
   notifyCaptureReady,
+  pickSaveImagePath,
   runInPlaceTranslate,
   runOcr,
   saveCaptureRegion,
@@ -41,10 +42,29 @@ import type {
 const PALETTE = ["#D92B3A", "#F7630C", "#EAB308", "#0F7B0F", "#0067C0", "#FFFFFF"];
 const STROKES = [2, 3, 5];
 
+function getMosaicBlockSize(strokeWidth: number): number {
+  if (strokeWidth <= 2) return 14;
+  if (strokeWidth <= 3) return 20;
+  return 28;
+}
+
+function getTextFontSize(strokeWidth: number): number {
+  if (strokeWidth <= 2) return 18;
+  if (strokeWidth <= 3) return 24;
+  return 34;
+}
+
 type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 
 type DragState =
-  | { kind: "create"; originX: number; originY: number; pendingWin: DetectedWindow | null }
+  | {
+      kind: "create";
+      originX: number;
+      originY: number;
+      originRawX: number;
+      originRawY: number;
+      pendingWin: DetectedWindow | null;
+    }
   | { kind: "move"; startX: number; startY: number; initial: SelectionRect }
   | { kind: "resize"; handle: ResizeHandle; startX: number; startY: number; initial: SelectionRect };
 
@@ -183,8 +203,10 @@ export const CaptureOverlay: React.FC = () => {
 
   const fallbackBlobUrlRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const trSeqRef = useRef(0);
   const actionBusyRef = useRef(false);
   const textCommittedRef = useRef(false);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const hoveredWinRef = useRef<DetectedWindow | null>(null);
   const hoveredParentRef = useRef<DetectedWindow | null>(null);
   const preferParentWinRef = useRef(false);
@@ -227,6 +249,7 @@ export const CaptureOverlay: React.FC = () => {
 
   // WeChat-Style In-Place Translation State
   const [trLoading, setTrLoading] = useState(false);
+  const [trElapsedSec, setTrElapsedSec] = useState(0);
   const [trResult, setTrResult] = useState<InPlaceTranslateResult | null>(null);
   const [targetLang, setTargetLang] = useState<string>("auto");
   const [comparingOriginal, setComparingOriginal] = useState(false);
@@ -235,11 +258,34 @@ export const CaptureOverlay: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
 
-  const flashToast = useCallback((msg: string) => {
+  const flashToast = useCallback((msg: string, durationMs = 2400) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
+    toastTimer.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
+
+  // Live elapsed timer while translation is in-flight so users see responsive progress
+  useEffect(() => {
+    if (!trLoading) {
+      setTrElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setTrElapsedSec(0);
+    const id = window.setInterval(() => {
+      setTrElapsedSec((Date.now() - startedAt) / 1000);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [trLoading]);
+
+  // Reliably focus the live text annotation input whenever opened or repositioned
+  useEffect(() => {
+    if (!textInput) return;
+    const raf = requestAnimationFrame(() => {
+      textInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [textInput?.x, textInput?.y]);
 
   const clearOverlayState = useCallback(() => {
     hoveredWinRef.current = null;
@@ -260,6 +306,7 @@ export const CaptureOverlay: React.FC = () => {
     setOcrLoading(false);
     setOcrResult(null);
     setSelectedOcrIds(new Set());
+    trSeqRef.current += 1;
     setTrLoading(false);
     setTrResult(null);
     setTargetLang("auto");
@@ -419,7 +466,7 @@ export const CaptureOverlay: React.FC = () => {
     };
   }, [loadSessionImage, clearOverlayState, revokeFallbackUrl]);
 
-  const toCanvasCoords = useCallback(
+  const toCanvasCoordsRaw = useCallback(
     (clientX: number, clientY: number) => {
       const img = bgImgRef.current;
       const srcW = img?.naturalWidth || session?.width || 0;
@@ -429,11 +476,22 @@ export const CaptureOverlay: React.FC = () => {
       const scaleX = srcW / Math.max(1, rect.width);
       const scaleY = srcH / Math.max(1, rect.height);
       return {
-        x: Math.max(0, Math.min(srcW, Math.round((clientX - rect.left) * scaleX))),
-        y: Math.max(0, Math.min(srcH, Math.round((clientY - rect.top) * scaleY))),
+        x: Math.max(0, Math.min(srcW, (clientX - rect.left) * scaleX)),
+        y: Math.max(0, Math.min(srcH, (clientY - rect.top) * scaleY)),
       };
     },
     [session]
+  );
+
+  const toCanvasCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const raw = toCanvasCoordsRaw(clientX, clientY);
+      return {
+        x: Math.round(raw.x),
+        y: Math.round(raw.y),
+      };
+    },
+    [toCanvasCoordsRaw]
   );
 
   const toCssRect = useCallback(
@@ -468,7 +526,9 @@ export const CaptureOverlay: React.FC = () => {
       }
 
       if (magPosRef.current) {
-        magPosRef.current.textContent = `${px}, ${py}`;
+        const vx = (session?.originX ?? 0) + px;
+        const vy = (session?.originY ?? 0) + py;
+        magPosRef.current.textContent = `${vx}, ${vy}`;
       }
 
       const src = bgImgRef.current;
@@ -530,7 +590,7 @@ export const CaptureOverlay: React.FC = () => {
       }
       mctx.stroke();
     },
-    []
+    [session?.originX, session?.originY]
   );
 
   const handleCopy = useCallback(async () => {
@@ -606,10 +666,13 @@ export const CaptureOverlay: React.FC = () => {
       if (isTauri()) {
         await getCurrentWindow().setAlwaysOnTop(false);
       }
-      const filePath = await save({
-        defaultPath: `PinTrans_${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`,
-        filters: [{ name: "PNG Image", extensions: ["png"] }],
-      });
+      const anchor = session
+        ? {
+            x: session.originX + selection.x + selection.w / 2,
+            y: session.originY + selection.y + selection.h / 2,
+          }
+        : undefined;
+      const filePath = await pickSaveImagePath(formatLocalSaveFilename("PinTrans"), anchor);
       if (!filePath) return;
 
       const hasCustomLayers = annotations.length > 0 || (Boolean(trResult) && !comparingOriginal);
@@ -637,7 +700,7 @@ export const CaptureOverlay: React.FC = () => {
       }
       actionBusyRef.current = false;
     }
-  }, [selection, annotations, trResult, comparingOriginal, flashToast]);
+  }, [selection, session, annotations, trResult, comparingOriginal, flashToast]);
 
   const handleUndo = useCallback(() => {
     setAnnotations((prev) => {
@@ -679,7 +742,7 @@ export const CaptureOverlay: React.FC = () => {
         if (res.rawLines.length === 0) {
           flashToast(settings.language === "zh-CN" ? "未检测到可识别文字" : "No text detected");
         } else if (res.fallbackNotice) {
-          flashToast(res.fallbackNotice);
+          flashToast(res.fallbackNotice, 4000);
         }
       } catch (err) {
         flashToast(`OCR Error: ${String(err)}`);
@@ -724,6 +787,12 @@ export const CaptureOverlay: React.FC = () => {
     [flashToast, settings.language]
   );
 
+  const cancelTranslate = useCallback(() => {
+    trSeqRef.current += 1;
+    setTrLoading(false);
+    flashToast(settings.language === "zh-CN" ? "已取消翻译" : "Translation cancelled", 1600);
+  }, [flashToast, settings.language]);
+
   const triggerTranslateForSelection = useCallback(
     async (opts?: { selOverride?: SelectionRect; langOverride?: string; forceRun?: boolean }) => {
       const targetSel = opts?.selOverride ?? selection;
@@ -736,6 +805,7 @@ export const CaptureOverlay: React.FC = () => {
         return;
       }
 
+      const seq = ++trSeqRef.current;
       const nextLang = opts?.langOverride ?? targetLang;
       setActiveTool("none");
       setOcrResult(null);
@@ -751,15 +821,21 @@ export const CaptureOverlay: React.FC = () => {
           targetLang: nextLang,
           cachedOcr: cached,
         });
+        if (seq !== trSeqRef.current) return;
         setTrResult(res);
         setSweepKey((k) => k + 1);
         if (res.blocks.length === 0) {
           flashToast(settings.language === "zh-CN" ? "未检测到可翻译文字" : "No text to translate");
+        } else if (res.ocr.fallbackNotice) {
+          flashToast(res.ocr.fallbackNotice, 3800);
         }
       } catch (err) {
-        flashToast(`${String(err)}`);
+        if (seq !== trSeqRef.current) return;
+        flashToast(`${String(err)}`, 3600);
       } finally {
-        setTrLoading(false);
+        if (seq === trSeqRef.current) {
+          setTrLoading(false);
+        }
       }
     },
     [selection, trResult, ocrResult, targetLang, flashToast, settings.language]
@@ -768,8 +844,15 @@ export const CaptureOverlay: React.FC = () => {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (textInput) {
-        if (e.key === "Escape") {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const isEditingField =
+        Boolean(textInput) ||
+        targetTag === "INPUT" ||
+        targetTag === "TEXTAREA" ||
+        targetTag === "SELECT";
+      if (isEditingField) {
+        if (textInput && e.key === "Escape") {
+          e.preventDefault();
           textCommittedRef.current = true;
           setTextInput(null);
         }
@@ -777,7 +860,9 @@ export const CaptureOverlay: React.FC = () => {
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        if (ocrResult) {
+        if (trLoading) {
+          cancelTranslate();
+        } else if (ocrResult) {
           setOcrResult(null);
           setSelectedOcrIds(new Set());
         } else if (trResult) {
@@ -860,7 +945,9 @@ export const CaptureOverlay: React.FC = () => {
     textInput,
     activeTool,
     ocrResult,
+    trLoading,
     trResult,
+    cancelTranslate,
     selectedOcrIds,
     selection,
     session,
@@ -905,7 +992,8 @@ export const CaptureOverlay: React.FC = () => {
     }
     if (e.button !== 0 || (e.target as HTMLElement).closest("[data-capture-ui]")) return;
 
-    const pt = toCanvasCoords(e.clientX, e.clientY);
+    const rawPt = toCanvasCoordsRaw(e.clientX, e.clientY);
+    const pt = { x: Math.round(rawPt.x), y: Math.round(rawPt.y) };
 
     if (selection) {
       const inside =
@@ -918,6 +1006,25 @@ export const CaptureOverlay: React.FC = () => {
         const localX = pt.x - selection.x;
         const localY = pt.y - selection.y;
         if (activeTool === "text") {
+          // CRITICAL: preventDefault stops the browser's default mousedown focus shift on the
+          // non-focusable stage div from immediately blurring the newly mounted <input>!
+          e.preventDefault();
+          if (textInput && textInput.value.trim()) {
+            const committedVal = textInput.value.trim();
+            setAnnotations((prev) => [
+              ...prev,
+              {
+                id: crypto.randomUUID(),
+                type: "text",
+                x: textInput.x,
+                y: textInput.y,
+                text: committedVal,
+                color: activeColor,
+                fontSize: getTextFontSize(strokeWidth),
+              },
+            ]);
+            setRedoStack([]);
+          }
           textCommittedRef.current = false;
           setTextInput({ x: localX, y: localY, value: "" });
           return;
@@ -953,7 +1060,7 @@ export const CaptureOverlay: React.FC = () => {
             y: localY,
             w: 0,
             h: 0,
-            blockSize: strokeWidth * 4,
+            blockSize: getMosaicBlockSize(strokeWidth),
           });
         }
         return;
@@ -976,13 +1083,21 @@ export const CaptureOverlay: React.FC = () => {
 
     const clickedWin = !selection ? hoveredWinRef.current : null;
     clearOverlayState();
-    setDragState({ kind: "create", originX: pt.x, originY: pt.y, pendingWin: clickedWin });
+    setDragState({
+      kind: "create",
+      originX: pt.x,
+      originY: pt.y,
+      originRawX: rawPt.x,
+      originRawY: rawPt.y,
+      pendingWin: clickedWin,
+    });
     setSelection({ x: pt.x, y: pt.y, w: 0, h: 0 });
   };
 
   const onStageMouseMove = (e: React.MouseEvent) => {
     cursorRef.current = { x: e.clientX, y: e.clientY };
-    const pt = toCanvasCoords(e.clientX, e.clientY);
+    const rawPt = toCanvasCoordsRaw(e.clientX, e.clientY);
+    const pt = { x: Math.round(rawPt.x), y: Math.round(rawPt.y) };
     const srcW = bgImgRef.current?.naturalWidth || session?.width || 0;
     const srcH = bgImgRef.current?.naturalHeight || session?.height || 0;
 
@@ -1007,12 +1122,12 @@ export const CaptureOverlay: React.FC = () => {
 
     if (dragState && srcW > 0 && srcH > 0) {
       if (dragState.kind === "create") {
-        setSelection({
-          x: Math.min(dragState.originX, pt.x),
-          y: Math.min(dragState.originY, pt.y),
-          w: Math.abs(pt.x - dragState.originX),
-          h: Math.abs(pt.y - dragState.originY),
-        });
+        // Compute width/height from unrounded deltas to eliminate ±1px double-rounding error
+        const x = Math.max(0, Math.min(srcW, Math.round(Math.min(dragState.originRawX, rawPt.x))));
+        const y = Math.max(0, Math.min(srcH, Math.round(Math.min(dragState.originRawY, rawPt.y))));
+        const w = Math.min(srcW - x, Math.round(Math.abs(rawPt.x - dragState.originRawX)));
+        const h = Math.min(srcH - y, Math.round(Math.abs(rawPt.y - dragState.originRawY)));
+        setSelection({ x, y, w, h });
       } else if (dragState.kind === "move") {
         const dx = pt.x - dragState.startX;
         const dy = pt.y - dragState.startY;
@@ -1120,10 +1235,10 @@ export const CaptureOverlay: React.FC = () => {
           id: crypto.randomUUID(),
           type: "text",
           x: textInput.x,
-          y: textInput.y + 16,
+          y: textInput.y,
           text: textInput.value.trim(),
           color: activeColor,
-          fontSize: strokeWidth * 5 + 8,
+          fontSize: getTextFontSize(strokeWidth),
         },
       ]);
       setRedoStack([]);
@@ -1147,21 +1262,27 @@ export const CaptureOverlay: React.FC = () => {
     imageReady &&
     (!activeRect || dragState?.kind === "create" || dragState?.kind === "resize");
 
-  // Smart viewport-clamped toolbar placement
-  const toolbarEstW = 540;
-  const toolbarEstH = activeTool !== "none" ? 90 : 44;
+  // Smart viewport-clamped toolbar placement: anchor MAIN bar at a fixed Y independent of activeTool
+  // so toggling annotation tools NEVER shifts the main toolbar underneath the cursor!
+  const toolbarEstW = 560;
+  const mainToolbarH = 44;
+  const subBarH = 44;
   let tbLeft = 8;
   let tbTop = 8;
+  let subBarAbove = false;
   if (activeRect) {
     tbLeft = Math.max(8, Math.min(viewport.w - toolbarEstW - 8, activeRect.x + activeRect.w - toolbarEstW));
     const spaceBelow = viewport.h - (activeRect.y + activeRect.h);
     const spaceAbove = activeRect.y;
-    if (spaceBelow >= toolbarEstH + 12) {
+    if (spaceBelow >= mainToolbarH + 12) {
       tbTop = activeRect.y + activeRect.h + 8;
-    } else if (spaceAbove >= toolbarEstH + 12) {
-      tbTop = activeRect.y - toolbarEstH - 8;
+      subBarAbove = viewport.h - (tbTop + mainToolbarH) < subBarH + 10;
+    } else if (spaceAbove >= mainToolbarH + 12) {
+      tbTop = activeRect.y - mainToolbarH - 8;
+      subBarAbove = tbTop >= subBarH + 10;
     } else {
-      tbTop = Math.max(8, activeRect.y + activeRect.h - toolbarEstH - 10);
+      tbTop = Math.max(8, activeRect.y + activeRect.h - mainToolbarH - 10);
+      subBarAbove = true;
     }
   }
 
@@ -1287,14 +1408,24 @@ export const CaptureOverlay: React.FC = () => {
               className="animate-fly-in absolute z-45 flex items-center gap-1.5 rounded-[9px] border px-2 py-1 text-[11.5px] whitespace-nowrap backdrop-blur-2xl"
             >
               {trLoading ? (
-                <span className="flex items-center gap-1.5 px-1 text-[var(--accent)]">
-                  <Icon name="refreshCw" size={12} className="animate-spin" />
-                  <span>
-                    {settings.language === "zh-CN"
-                      ? "正在识别并原位翻译..."
-                      : "Translating in-place..."}
+                <div className="flex items-center gap-2 px-1">
+                  <span className="flex items-center gap-1.5 text-[var(--accent)]">
+                    <Icon name="refreshCw" size={12} className="animate-spin" />
+                    <span>
+                      {settings.language === "zh-CN"
+                        ? `正在识别并原位翻译… (${trElapsedSec.toFixed(1)}s)`
+                        : `Translating in-place… (${trElapsedSec.toFixed(1)}s)`}
+                    </span>
                   </span>
-                </span>
+                  <button
+                    type="button"
+                    onClick={cancelTranslate}
+                    className="cursor-pointer rounded-[5px] border px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                    style={{ borderColor: "var(--border-2)" }}
+                  >
+                    {settings.language === "zh-CN" ? "取消" : "Cancel"}
+                  </button>
+                </div>
               ) : (
                 trResult && (
                   <>
@@ -1413,8 +1544,21 @@ export const CaptureOverlay: React.FC = () => {
                         borderColor: "var(--success-border)",
                       }}
                     >
-                      ● PaddleOCR · {ocrResult.elapsedMs}ms
+                      ● {ocrResult.engineUsed || "PaddleOCR"} · {ocrResult.elapsedMs}ms
                     </span>
+                    {ocrResult.fallbackNotice && (
+                      <span
+                        title={ocrResult.fallbackNotice}
+                        className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-semibold"
+                        style={{
+                          background: "var(--warning-soft)",
+                          color: "var(--warning)",
+                          borderColor: "var(--warning-border)",
+                        }}
+                      >
+                        {settings.language === "zh-CN" ? "已降级 PaddleOCR" : "Fallback: PaddleOCR"}
+                      </span>
+                    )}
                     <span className="text-[var(--fg-secondary)]">
                       {settings.language === "zh-CN"
                         ? `已选 ${selectedOcrIds.size} / ${ocrResult.rawLines.length} 处`
@@ -1452,81 +1596,128 @@ export const CaptureOverlay: React.FC = () => {
 
           {textInput && (
             <input
+              ref={textInputRef}
               data-capture-ui
               autoFocus
               value={textInput.value}
+              onMouseDown={(e) => e.stopPropagation()}
               onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
               onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitTextAnnotation();
                 } else if (e.key === "Escape") {
+                  e.preventDefault();
                   textCommittedRef.current = true;
                   setTextInput(null);
                 }
               }}
               onBlur={commitTextAnnotation}
               style={{
-                left: (textInput.x / Math.max(1, selection.w)) * activeRect.w,
-                top: (textInput.y / Math.max(1, selection.h)) * activeRect.h,
+                left: Math.max(
+                  2,
+                  Math.min(
+                    Math.max(2, activeRect.w - 150),
+                    (textInput.x / Math.max(1, selection.w)) * activeRect.w
+                  )
+                ),
+                top: Math.max(
+                  2,
+                  Math.min(
+                    Math.max(2, activeRect.h - 32),
+                    (textInput.y / Math.max(1, selection.h)) * activeRect.h
+                  )
+                ),
                 color: activeColor,
+                fontSize: Math.max(
+                  12,
+                  Math.round(
+                    (getTextFontSize(strokeWidth) * activeRect.h) / Math.max(1, selection.h)
+                  )
+                ),
+                lineHeight: 1.2,
               }}
-              className="absolute z-40 min-w-[120px] rounded border border-[#38BDF8] bg-black/70 px-2 py-0.5 text-sm font-semibold outline-none"
-              placeholder="输入标注文字..."
+              className="absolute z-40 min-w-[140px] rounded border border-[#38BDF8] bg-black/75 px-2 py-0.5 font-semibold shadow-lg outline-none select-text"
+              placeholder={settings.language === "zh-CN" ? "输入标注文字，Enter 确认..." : "Type text, Enter to confirm..."}
             />
           )}
         </div>
       )}
 
-      {/* Viewport-Clamped Floating Fluent Toolbar */}
+      {/* Viewport-Clamped Floating Fluent Toolbar (main bar position stays 100% stable across tool switches) */}
       {activeRect && !dragState && (
         <div
           data-capture-ui
           style={{ left: tbLeft, top: tbTop }}
-          className="animate-fly-in fixed z-45 flex flex-col items-end gap-1.5"
+          className="animate-fly-in fixed z-45"
         >
           {activeTool !== "none" && (
             <div
-              className="flex items-center gap-2 rounded-[9px] border px-2.5 py-1.5 backdrop-blur-2xl"
+              className={`absolute right-0 flex items-center gap-2 rounded-[9px] border px-2.5 py-1.5 whitespace-nowrap backdrop-blur-2xl ${
+                subBarAbove ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]"
+              }`}
               style={{
                 background: "var(--bg-acrylic-strong)",
                 borderColor: "var(--border-2)",
                 boxShadow: "var(--shadow-flyout)",
               }}
             >
-              {STROKES.map((s) => (
+              {STROKES.map((s, idx) => (
                 <button
                   key={s}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setStrokeWidth(s)}
-                  className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] ${
-                    strokeWidth === s ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-subtle-hover)]"
+                  title={
+                    activeTool === "mosaic"
+                      ? ["14px", "20px", "28px"][idx]
+                      : activeTool === "text"
+                      ? ["18px", "24px", "34px"][idx]
+                      : `${s}px`
+                  }
+                  className={`flex h-6 min-w-6 cursor-pointer items-center justify-center rounded-[6px] px-1 text-[11px] font-semibold ${
+                    strokeWidth === s
+                      ? "border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle-hover)]"
                   }`}
                 >
-                  <span
-                    style={{
-                      width: s + 3,
-                      height: s + 3,
-                      background: strokeWidth === s ? "var(--accent)" : "var(--fg-primary)",
-                    }}
-                    className="block rounded-full"
-                  />
+                  {activeTool === "text" || activeTool === "mosaic" ? (
+                    <span>{["S", "M", "L"][idx]}</span>
+                  ) : (
+                    <span
+                      style={{
+                        width: s + 3,
+                        height: s + 3,
+                        background: strokeWidth === s ? "var(--accent)" : "var(--fg-primary)",
+                      }}
+                      className="block rounded-full"
+                    />
+                  )}
                 </button>
               ))}
-              <div className="mx-0.5 h-4 w-px bg-[var(--border-2)]" />
-              {PALETTE.map((c) => (
-                <button
-                  key={c}
-                  onClick={() => setActiveColor(c)}
-                  style={{
-                    background: c,
-                    boxShadow:
-                      activeColor === c
-                        ? "0 0 0 2px var(--bg-acrylic-strong), 0 0 0 3.5px var(--accent)"
-                        : undefined,
-                  }}
-                  className="h-4 w-4 cursor-pointer rounded-full border border-black/20 transition-transform hover:scale-110"
-                />
-              ))}
+              {activeTool !== "mosaic" && (
+                <>
+                  <div className="mx-0.5 h-4 w-px bg-[var(--border-2)]" />
+                  {PALETTE.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setActiveColor(c)}
+                      style={{
+                        background: c,
+                        boxShadow:
+                          activeColor === c
+                            ? "0 0 0 2px var(--bg-acrylic-strong), 0 0 0 3.5px var(--accent)"
+                            : undefined,
+                      }}
+                      className="h-4 w-4 cursor-pointer rounded-full border border-black/20 transition-transform hover:scale-110"
+                    />
+                  ))}
+                </>
+              )}
               <div className="mx-0.5 h-4 w-px bg-[var(--border-2)]" />
               <span className="text-[11px] text-[var(--fg-secondary)]">{t("vectorHint")}</span>
             </div>

@@ -182,6 +182,26 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   await invoke("copy_text_clipboard", { text });
 }
 
+export function formatLocalSaveFilename(prefix: string = "PinTrans"): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  return `${prefix}_${date}_${time}.png`;
+}
+
+export async function pickSaveImagePath(
+  defaultFilename: string,
+  anchor?: { x: number; y: number }
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>("pick_save_image_path", {
+    defaultFilename,
+    anchorX: anchor ? Math.round(anchor.x) : null,
+    anchorY: anchor ? Math.round(anchor.y) : null,
+  });
+}
+
 export async function saveImageToFile(path: string, pngBytes: Uint8Array): Promise<void> {
   if (!isTauri()) return;
   await invoke("save_image_file", { path, pngBase64: uint8ToBase64(pngBytes) });

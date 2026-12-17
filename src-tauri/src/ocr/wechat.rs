@@ -40,7 +40,7 @@ pub fn detect_local_wechat_ocr() -> WeChatOcrStatus {
                     version: Some(format!("WeChat 4.x ({ver})")),
                     ocr_path: Some(ocr_p.to_string_lossy().to_string()),
                     mmmojo_path: Some(mm_p.to_string_lossy().to_string()),
-                    note: "已探测到本机微信 4.x OCR 组件；运行异常时将自动无感降级回内置 PaddleOCR"
+                    note: "已探测到本机微信 4.x OCR 组件（当前版本运行桥暂未启用，实际识别将自动降级为内置 PaddleOCR）"
                         .to_string(),
                 };
             }
@@ -72,7 +72,7 @@ pub fn detect_local_wechat_ocr() -> WeChatOcrStatus {
             version: Some("WeChat 3.x".to_string()),
             ocr_path: Some(ocr_p.to_string_lossy().to_string()),
             mmmojo_path: Some(mm_p.to_string_lossy().to_string()),
-            note: "已探测到本机微信 3.x OCR 组件；运行异常时将自动无感降级回内置 PaddleOCR"
+            note: "已探测到本机微信 3.x OCR 组件（当前版本运行桥暂未启用，实际识别将自动降级为内置 PaddleOCR）"
                 .to_string(),
         };
     }

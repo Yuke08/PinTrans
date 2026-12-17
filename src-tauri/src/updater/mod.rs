@@ -284,7 +284,7 @@ pub async fn check_for_update_from_url(
         }
         if status.as_u16() == 404 {
             return Err(
-                "未找到已发布的在线版本（仓库可能尚未公开发布 Release）".to_string(),
+                "暂未发现可用在线版本（仓库可能尚未公开发布 Release）".to_string(),
             );
         }
         return Err(format!("更新服务器返回错误 HTTP {}", status.as_u16()));
@@ -751,7 +751,7 @@ mod tests {
         let err_404 = check_for_update_from_url(&url_404, "0.1.1")
             .await
             .expect_err("404 should fail");
-        assert!(err_404.contains("未找到已发布的在线版本"));
+        assert!(err_404.contains("暂未发现可用在线版本"));
 
         // 4. 403 Rate limit -> friendly error
         let url_403 = spawn_mock_http_server(
