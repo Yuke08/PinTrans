@@ -8,6 +8,7 @@ export interface AppSettings {
   theme: "system" | "light" | "dark";
   language: "zh-CN" | "en-US";
   autostart: boolean;
+  autoCheckUpdate: boolean;
   smartWindowDetect: boolean;
   showMagnifier: boolean;
   shortcuts: ShortcutConfig;
@@ -24,6 +25,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   language: "zh-CN",
   autostart: false,
+  autoCheckUpdate: true,
   smartWindowDetect: true,
   showMagnifier: true,
   shortcuts: {
@@ -230,4 +232,27 @@ export interface TranslateTestOutput {
   translated: string;
   providerUsed: string;
   elapsedMs: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseName: string;
+  hasUpdate: boolean;
+  publishedAt: string | null;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  checkedAt: number;
+}
+
+export interface UpdateDownloadProgress {
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  status: "downloading" | "verifying" | "launching" | "done" | "error";
+  error?: string | null;
 }

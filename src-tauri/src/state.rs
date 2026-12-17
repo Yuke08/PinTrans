@@ -24,12 +24,18 @@ impl Default for ShortcutConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: String,             // "system" | "light" | "dark"
     pub language: String,          // "zh-CN" | "en-US"
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
     pub smart_window_detect: bool,
     pub show_magnifier: bool,
     pub shortcuts: ShortcutConfig,
@@ -49,6 +55,7 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             language: "zh-CN".to_string(),
             autostart: false,
+            auto_check_update: true,
             smart_window_detect: true,
             show_magnifier: true,
             shortcuts: ShortcutConfig::default(),
@@ -210,6 +217,9 @@ pub struct AppState {
     pub standby_pin_ready: AtomicBool,
     pub settings: RwLock<AppSettings>,
     pub shortcut_errors: RwLock<HashMap<String, String>>,
+    pub latest_update: RwLock<Option<crate::updater::UpdateCheckResult>>,
+    pub update_downloading: AtomicBool,
+    pub tray_update_item: RwLock<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     pub ocr: Arc<OcrService>,
     pub resource_dir: PathBuf,
 }
@@ -225,6 +235,9 @@ impl AppState {
             standby_pin_ready: AtomicBool::new(false),
             settings: RwLock::new(AppSettings::load()),
             shortcut_errors: RwLock::new(HashMap::new()),
+            latest_update: RwLock::new(None),
+            update_downloading: AtomicBool::new(false),
+            tray_update_item: RwLock::new(None),
             ocr: Arc::new(OcrService::new(resource_dir.clone())),
             resource_dir,
         }

@@ -7,6 +7,7 @@ import type {
   OcrResult,
   PinMeta,
   TranslateTestOutput,
+  UpdateCheckResult,
   WeChatOcrStatus,
 } from "@/types";
 
@@ -284,4 +285,39 @@ export async function saveSecret(keyName: string, plaintext: string): Promise<vo
 export async function listSecrets(): Promise<string[]> {
   if (!isTauri()) return [];
   return invoke<string[]>("list_secrets");
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauri()) return "0.1.1";
+  return invoke<string>("get_app_version");
+}
+
+export async function getCachedUpdate(): Promise<UpdateCheckResult | null> {
+  if (!isTauri()) return null;
+  return invoke<UpdateCheckResult | null>("get_cached_update");
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_update");
+}
+
+export async function downloadAndInstallUpdate(params: {
+  downloadUrl: string;
+  assetName: string;
+  expectedSize?: number | null;
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("download_and_install_update", {
+    downloadUrl: params.downloadUrl,
+    assetName: params.assetName,
+    expectedSize: params.expectedSize ?? null,
+  });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauri()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke("open_external_url", { url });
 }

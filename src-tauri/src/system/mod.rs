@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    AppHandle, Emitter, Manager,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -58,8 +58,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let item_settings =
         MenuItem::with_id(app, "tray_settings", "设置中心...", true, None::<&str>)
             .map_err(|e| e.to_string())?;
+    let item_update =
+        MenuItem::with_id(app, "tray_check_update", "检查更新...", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let item_quit = MenuItem::with_id(app, "tray_quit", "退出 PinTrans", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+
+    *app.state::<AppState>().tray_update_item.write() = Some(item_update.clone());
 
     let menu = Menu::with_items(
         app,
@@ -69,6 +74,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             &item_ocr,
             &sep,
             &item_settings,
+            &item_update,
             &item_quit,
         ],
     )
@@ -90,6 +96,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             }
             "tray_settings" => {
                 window_mgr::open_settings_window(app);
+            }
+            "tray_check_update" => {
+                window_mgr::open_settings_window(app);
+                let _ = app.emit(
+                    "settings:navigate",
+                    serde_json::json!({ "pane": "about", "checkUpdate": true }),
+                );
             }
             "tray_quit" => {
                 window_mgr::quit_cleanly(app);
@@ -113,6 +126,39 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
     builder.build(app).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn notify_tray_update(app: &AppHandle, result: &crate::updater::UpdateCheckResult) {
+    let state = app.state::<AppState>();
+    let en = state.settings.read().language == "en-US";
+    let label = if result.has_update {
+        if en {
+            format!("Update Available (v{})...", result.latest_version)
+        } else {
+            format!("发现新版本 (v{})...", result.latest_version)
+        }
+    } else if en {
+        "Check for Updates...".to_string()
+    } else {
+        "检查更新...".to_string()
+    };
+
+    if let Some(item) = state.tray_update_item.read().as_ref() {
+        let _ = item.set_text(label);
+    }
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tooltip = if result.has_update {
+            if en {
+                format!("PinTrans · Update v{} available", result.latest_version)
+            } else {
+                format!("PinTrans · 发现新版本 v{}", result.latest_version)
+            }
+        } else {
+            "PinTrans · F1 截图".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
 }
 
 pub fn normalize_shortcut(raw: &str) -> String {

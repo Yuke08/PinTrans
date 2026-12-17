@@ -5,6 +5,7 @@ mod ocr;
 mod state;
 mod system;
 mod translate;
+mod updater;
 mod window_mgr;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -489,6 +490,9 @@ async fn update_settings(
     }
 
     *state.settings.write() = settings.clone();
+    if let Some(cached) = state.latest_update.read().clone() {
+        system::notify_tray_update(&app, &cached);
+    }
     let _ = app.emit("settings:updated", &settings);
     Ok(state.shortcut_errors.read().clone())
 }
@@ -496,6 +500,43 @@ async fn update_settings(
 #[tauri::command]
 async fn open_settings(app: AppHandle) {
     window_mgr::open_settings_window(&app);
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::current_app_version()
+}
+
+#[tauri::command]
+fn get_cached_update(state: State<AppState>) -> Option<updater::UpdateCheckResult> {
+    state.latest_update.read().clone()
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<updater::UpdateCheckResult, String> {
+    let result = updater::check_for_update().await?;
+    *state.latest_update.write() = Some(result.clone());
+    system::notify_tray_update(&app, &result);
+    let _ = app.emit("update:checked", &result);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    updater::download_and_install(&app, download_url, asset_name, expected_size).await
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -563,12 +604,26 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("."));
             let app_state = AppState::new(resource_dir);
             let initial_shortcuts = app_state.settings.read().shortcuts.clone();
+            let auto_check_update = app_state.settings.read().auto_check_update;
             app.manage(app_state);
 
             let handle = app.handle();
             system::setup_tray(handle)?;
             system::register_shortcuts(handle, &initial_shortcuts);
             window_mgr::prewarm_windows(handle);
+
+            if auto_check_update {
+                let bg_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if let Ok(result) = updater::check_for_update().await {
+                        let st = bg_handle.state::<AppState>();
+                        *st.latest_update.write() = Some(result.clone());
+                        system::notify_tray_update(&bg_handle, &result);
+                        let _ = bg_handle.emit("update:checked", &result);
+                    }
+                });
+            }
 
             if let Some(settings_win) = app.get_webview_window("settings") {
                 let win_clone = settings_win.clone();
@@ -618,6 +673,11 @@ pub fn run() {
             get_shortcut_errors,
             update_settings,
             open_settings,
+            get_app_version,
+            get_cached_update,
+            check_for_update,
+            download_and_install_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PinTrans");

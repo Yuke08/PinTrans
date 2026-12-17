@@ -3,15 +3,21 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppBrandMark, Icon, type IconName } from "@/components/Icons";
 import { BrandMark, type BrandKey } from "@/components/BrandMarks";
+import { ReleaseNotesView } from "@/components/ReleaseNotesView";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { translate } from "@/i18n";
 import {
+  checkForUpdate,
   deleteOcrModel,
   detectWeChatOcr,
+  downloadAndInstallUpdate,
   downloadOcrModel,
+  getAppVersion,
+  getCachedUpdate,
   isTauri,
   listOcrModels,
   listSecrets,
+  openExternalUrl,
   saveSecret,
   testTranslateConnection,
   triggerCapture,
@@ -21,6 +27,8 @@ import {
   type AppSettings,
   type ModelDownloadProgress,
   type OcrModelInfo,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
   type WeChatOcrStatus,
 } from "@/types";
 
@@ -73,11 +81,36 @@ function normalizeShortcutKey(e: KeyboardEvent): string | null {
   return null;
 }
 
+const RELEASES_FALLBACK_URL = "https://github.com/Yuke08/PinTrans/releases";
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatPublishedDate(iso: string | null, locale: AppSettings["language"]): string | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleDateString(locale === "zh-CN" ? "zh-CN" : "en-US", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+}
+
 export const SettingsPage: React.FC = () => {
   const { settings, shortcutErrors, patchSettings, setSettings } = useSettingsStore();
   const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
 
   const [activePane, setActivePane] = useState<NavPane>("general");
+  const [appVersion, setAppVersion] = useState<string>("0.1.1");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
   const [recordingKey, setRecordingKey] = useState<keyof AppSettings["shortcuts"] | null>(null);
   const [wechatStatus, setWechatStatus] = useState<WeChatOcrStatus | null>(null);
   const [ocrModels, setOcrModels] = useState<OcrModelInfo[]>([]);
@@ -188,6 +221,133 @@ export const SettingsPage: React.FC = () => {
     await refreshOcrMetadata();
     flashToast(settings.language === "zh-CN" ? "已删除扩展模型" : "Model removed");
   };
+
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      try {
+        await openExternalUrl(url);
+      } catch (err) {
+        flashToast(String(err));
+      }
+    },
+    [flashToast]
+  );
+
+  const handleCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForUpdate();
+      setUpdateInfo(res);
+      setAppVersion(res.currentVersion);
+      if (res.hasUpdate) {
+        flashToast(
+          settings.language === "zh-CN"
+            ? `发现新版本 v${res.latestVersion}`
+            : `Update v${res.latestVersion} available`
+        );
+      } else {
+        flashToast(
+          settings.language === "zh-CN"
+            ? `当前已是最新版本 (v${res.currentVersion})`
+            : `Already up to date (v${res.currentVersion})`
+        );
+      }
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [flashToast, settings.language]);
+
+  const handleDownloadAndInstall = useCallback(async () => {
+    if (!updateInfo?.downloadUrl || !updateInfo.assetName) return;
+    setUpdateProgress({
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSize ?? 0,
+      status: "downloading",
+      error: null,
+    });
+    try {
+      await downloadAndInstallUpdate({
+        downloadUrl: updateInfo.downloadUrl,
+        assetName: updateInfo.assetName,
+        expectedSize: updateInfo.assetSize,
+      });
+    } catch (err) {
+      const msg = String(err);
+      setUpdateProgress({
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: updateInfo.assetSize ?? 0,
+        status: "error",
+        error: msg,
+      });
+      flashToast(msg);
+    }
+  }, [updateInfo, flashToast]);
+
+  useEffect(() => {
+    let disposed = false;
+    void Promise.all([getAppVersion(), getCachedUpdate()]).then(([ver, cached]) => {
+      if (disposed) return;
+      if (ver) setAppVersion(ver);
+      if (cached) setUpdateInfo(cached);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const updateBusyRef = useRef(false);
+  updateBusyRef.current =
+    checkingUpdate ||
+    updateProgress?.status === "downloading" ||
+    updateProgress?.status === "verifying" ||
+    updateProgress?.status === "launching";
+
+  const handleCheckUpdateRef = useRef(handleCheckUpdate);
+  handleCheckUpdateRef.current = handleCheckUpdate;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    void listen<UpdateCheckResult>("update:checked", (ev) => {
+      setUpdateInfo(ev.payload);
+      setAppVersion(ev.payload.currentVersion);
+      setUpdateError(null);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
+    void listen<UpdateDownloadProgress>("update:download-progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
+    void listen<{ pane?: NavPane; checkUpdate?: boolean }>("settings:navigate", (ev) => {
+      if (ev.payload?.pane) {
+        setActivePane(ev.payload.pane);
+      }
+      if (ev.payload?.checkUpdate && !updateBusyRef.current) {
+        void handleCheckUpdateRef.current();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+    };
+  }, []);
 
   // Global keydown listener while recording a custom shortcut
   useEffect(() => {
@@ -319,7 +479,18 @@ export const SettingsPage: React.FC = () => {
                   size={15}
                   className={active ? "text-[var(--accent)]" : ""}
                 />
-                <span>{item.label}</span>
+                <span className="flex-1 truncate">{item.label}</span>
+                {item.id === "about" && updateInfo?.hasUpdate && (
+                  <span
+                    className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    {t("updateNewBadge")}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -328,11 +499,28 @@ export const SettingsPage: React.FC = () => {
             className="mt-auto flex flex-col gap-1 rounded-[8px] border px-3 py-2.5 text-[11.5px] text-[var(--fg-secondary)]"
             style={{ background: "var(--bg-subtle)", borderColor: "var(--border-1)" }}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <strong className="text-[var(--fg-primary)]">PinTrans</strong>
-              <span className="mono text-[10.5px]">v0.1.1</span>
+              <span className="mono text-[10.5px]">v{appVersion}</span>
             </div>
-            <span>{t("navFooter")}</span>
+            {updateInfo?.hasUpdate ? (
+              <button
+                type="button"
+                title={t("updateNavTooltip")}
+                onClick={() => setActivePane("about")}
+                className="mt-0.5 flex cursor-pointer items-center justify-between rounded-[6px] border px-2 py-1 text-[11px] font-medium transition hover:opacity-90"
+                style={{
+                  background: "var(--accent-soft)",
+                  borderColor: "var(--accent-border)",
+                  color: "var(--accent)",
+                }}
+              >
+                <span className="mono">↑ v{updateInfo.latestVersion}</span>
+                <Icon name="chevronRight" size={12} />
+              </button>
+            ) : (
+              <span>{t("navFooter")}</span>
+            )}
           </div>
         </aside>
 
@@ -401,6 +589,12 @@ export const SettingsPage: React.FC = () => {
                   <FluentToggle
                     checked={settings.autostart}
                     onChange={(v) => void patchSettings({ autostart: v })}
+                  />
+                </SettingRow>
+                <SettingRow icon="refreshCw" title={t("autoUpdateTitle")} desc={t("autoUpdateDesc")}>
+                  <FluentToggle
+                    checked={settings.autoCheckUpdate}
+                    onChange={(v) => void patchSettings({ autoCheckUpdate: v })}
                   />
                 </SettingRow>
                 <SettingRow icon="appWindow" title={t("winDetectTitle")} desc={t("winDetectDesc")}>
@@ -1074,7 +1268,7 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <div className="flex items-center gap-2 text-[18px] font-bold">
                       <span>PinTrans</span>
-                      <StatusPill tone="blue">v0.1.1</StatusPill>
+                      <StatusPill tone="blue">v{appVersion}</StatusPill>
                       <StatusPill tone="green">MIT License</StatusPill>
                     </div>
                     <div className="mt-0.5 text-[12.5px] text-[var(--fg-secondary)]">
@@ -1095,6 +1289,258 @@ export const SettingsPage: React.FC = () => {
                     )
                   )}
                 </div>
+              </div>
+
+              {/* Online Update Check & Release Notes Card */}
+              <div
+                className="overflow-hidden rounded-[10px] border"
+                style={{
+                  background: "var(--bg-card)",
+                  borderColor: updateInfo?.hasUpdate ? "var(--accent-border)" : "var(--border-1)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] border text-[var(--accent)]"
+                      style={{ background: "var(--bg-subtle)", borderColor: "var(--border-1)" }}
+                    >
+                      <Icon name="download" size={15} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+                        <span>{t("updateSectionTitle")}</span>
+                        {checkingUpdate ? (
+                          <StatusPill tone="blue">{t("updateCheckingBtn")}</StatusPill>
+                        ) : updateError ? (
+                          <StatusPill tone="amber">{t("updateStatusError")}</StatusPill>
+                        ) : updateInfo?.hasUpdate ? (
+                          <StatusPill tone="blue">
+                            {t("updateStatusAvailable")} · v{updateInfo.latestVersion}
+                          </StatusPill>
+                        ) : updateInfo ? (
+                          <StatusPill tone="green">{t("updateStatusUpToDate")}</StatusPill>
+                        ) : null}
+                      </div>
+                      <div className="text-[12px] text-[var(--fg-secondary)]">
+                        {t("updateSectionDesc")}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      checkingUpdate ||
+                      updateProgress?.status === "downloading" ||
+                      updateProgress?.status === "verifying" ||
+                      updateProgress?.status === "launching"
+                    }
+                    onClick={() => void handleCheckUpdate()}
+                    className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border px-3 text-[12px] font-medium transition hover:bg-[var(--bg-subtle-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                    style={{ background: "var(--bg-card)", borderColor: "var(--border-2)" }}
+                  >
+                    <Icon
+                      name="refreshCw"
+                      size={13}
+                      className={checkingUpdate ? "animate-spin" : ""}
+                    />
+                    <span>{checkingUpdate ? t("updateCheckingBtn") : t("updateCheckBtn")}</span>
+                  </button>
+                </div>
+
+                {(updateError || updateInfo) && (
+                  <div
+                    className="flex flex-col gap-3 border-t px-4 py-3.5"
+                    style={{ background: "var(--bg-card-nested)", borderColor: "var(--border-1)" }}
+                  >
+                    {updateError && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border px-3 py-2.5 text-[12px]"
+                        style={{
+                          background: "var(--warning-soft)",
+                          borderColor: "var(--warning-border)",
+                          color: "var(--warning)",
+                        }}
+                      >
+                        <span className="min-w-0 flex-1 break-words">{updateError}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenExternalUrl(RELEASES_FALLBACK_URL)}
+                          className="flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-2.5 text-[11.5px] font-medium hover:opacity-85"
+                          style={{
+                            background: "var(--bg-card)",
+                            borderColor: "var(--border-2)",
+                            color: "var(--fg-primary)",
+                          }}
+                        >
+                          <Icon name="externalLink" size={12} />
+                          <span>{t("updateOpenReleasesFallback")}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {updateInfo && (
+                      <>
+                        {/* Version & Release Metadata Strip */}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[var(--fg-secondary)]">
+                              {t("updateCurrentVersion")}:
+                            </span>
+                            <span className="mono font-semibold text-[var(--fg-primary)]">
+                              v{updateInfo.currentVersion}
+                            </span>
+                            <span className="text-[var(--fg-tertiary)]">→</span>
+                            <span className="text-[var(--fg-secondary)]">
+                              {t("updateLatestVersion")}:
+                            </span>
+                            <span
+                              className="mono font-semibold"
+                              style={{
+                                color: updateInfo.hasUpdate
+                                  ? "var(--accent)"
+                                  : "var(--success)",
+                              }}
+                            >
+                              v{updateInfo.latestVersion}
+                            </span>
+                          </div>
+
+                          {formatPublishedDate(updateInfo.publishedAt, settings.language) && (
+                            <div className="flex items-center gap-1 text-[var(--fg-secondary)]">
+                              <span>{t("updatePublishedAt")}:</span>
+                              <span className="mono">
+                                {formatPublishedDate(updateInfo.publishedAt, settings.language)}
+                              </span>
+                            </div>
+                          )}
+
+                          {updateInfo.assetName && (
+                            <div className="flex items-center gap-1 text-[var(--fg-secondary)]">
+                              <span>{t("updateInstallerLabel")}:</span>
+                              <span className="mono">
+                                {updateInfo.assetName}
+                                {updateInfo.assetSize
+                                  ? ` (${formatBytes(updateInfo.assetSize)})`
+                                  : ""}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Release Notes Box */}
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--fg-secondary)]">
+                            <span>
+                              {t("updateNotesTitle")} · {updateInfo.releaseName}
+                            </span>
+                            <span className="mono font-normal text-[var(--fg-tertiary)]">
+                              {updateInfo.tagName}
+                            </span>
+                          </div>
+                          <div
+                            className="max-h-52 overflow-y-auto rounded-[8px] border px-3.5 py-2.5"
+                            style={{ background: "var(--bg-card)", borderColor: "var(--border-1)" }}
+                          >
+                            <ReleaseNotesView
+                              content={updateInfo.releaseNotes}
+                              emptyText={t("updateNoNotes")}
+                              onOpenUrl={(url) => void handleOpenExternalUrl(url)}
+                            />
+                          </div>
+                        </div>
+
+                        {/* Download Progress or Action Buttons */}
+                        {updateProgress &&
+                        (updateProgress.status === "downloading" ||
+                          updateProgress.status === "verifying" ||
+                          updateProgress.status === "launching") ? (
+                          <div className="flex flex-col gap-1.5 pt-0.5">
+                            <div className="flex items-center justify-between text-[11.5px]">
+                              <span className="font-medium text-[var(--accent)]">
+                                {updateProgress.status === "downloading"
+                                  ? t("updateDownloadingStatus")
+                                  : updateProgress.status === "verifying"
+                                  ? t("updateVerifyingStatus")
+                                  : t("updateLaunchingStatus")}
+                              </span>
+                              <span className="mono text-[var(--fg-secondary)]">
+                                {updateProgress.totalBytes > 0
+                                  ? `${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(
+                                      updateProgress.totalBytes
+                                    )} (${updateProgress.percent}%)`
+                                  : `${updateProgress.percent}%`}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                              <div
+                                style={{
+                                  width: `${Math.max(updateProgress.percent, 3)}%`,
+                                  background: "var(--accent-solid)",
+                                }}
+                                className="h-full transition-all"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {updateInfo.hasUpdate &&
+                              updateInfo.downloadUrl &&
+                              updateInfo.assetName ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadAndInstall()}
+                                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] px-3.5 text-[12px] font-semibold transition hover:opacity-92"
+                                  style={{
+                                    background: "var(--accent-solid)",
+                                    color: "var(--accent-on-solid)",
+                                  }}
+                                >
+                                  <Icon name="download" size={13} />
+                                  <span>
+                                    {updateProgress?.status === "error"
+                                      ? t("updateRetryBtn")
+                                      : `${t("updateDownloadInstallBtn")} v${updateInfo.latestVersion}`}
+                                  </span>
+                                </button>
+                              ) : updateInfo.hasUpdate ? (
+                                <span className="text-[11.5px] text-[var(--fg-secondary)]">
+                                  {t("updateNoAssetHint")}
+                                </span>
+                              ) : null}
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleOpenExternalUrl(
+                                    updateInfo.releaseUrl || RELEASES_FALLBACK_URL
+                                  )
+                                }
+                                className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] border px-3 text-[12px] font-medium transition hover:bg-[var(--bg-subtle-hover)]"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  borderColor: "var(--border-2)",
+                                  color: "var(--fg-primary)",
+                                }}
+                              >
+                                <Icon name="externalLink" size={12} />
+                                <span>{t("updateOpenReleaseBtn")}</span>
+                              </button>
+                            </div>
+
+                            {updateProgress?.status === "error" && updateProgress.error && (
+                              <span className="text-[11.5px] text-[var(--danger)]">
+                                {updateProgress.error}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5">
