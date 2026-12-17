@@ -539,7 +539,8 @@ export const SettingsPage: React.FC = () => {
         </aside>
 
         {/* Right Content Area */}
-        <main className="flex flex-col gap-4 overflow-y-auto px-7 py-6">
+        <main className="min-h-0 overflow-y-auto px-7 py-6">
+          <div className="flex flex-col gap-4">
           {activePane === "general" && (
             <>
               <div>
@@ -805,7 +806,7 @@ export const SettingsPage: React.FC = () => {
 
                 <div
                   onClick={() => void patchSettings({ ocrEngine: "wechat" })}
-                  className="overflow-hidden rounded-[8px] border transition"
+                  className="shrink-0 overflow-hidden rounded-[8px] border transition"
                   style={{
                     background: "var(--bg-card)",
                     borderColor:
@@ -1092,7 +1093,7 @@ export const SettingsPage: React.FC = () => {
                     setTestResult(null);
                     void patchSettings({ translateProvider: "llm" });
                   }}
-                  className="overflow-hidden rounded-[8px] border"
+                  className="shrink-0 overflow-hidden rounded-[8px] border"
                   style={{
                     background: "var(--bg-card)",
                     borderColor:
@@ -1203,7 +1204,7 @@ export const SettingsPage: React.FC = () => {
                     setTestResult(null);
                     void patchSettings({ translateProvider: "classic" });
                   }}
-                  className="overflow-hidden rounded-[8px] border"
+                  className="shrink-0 overflow-hidden rounded-[8px] border"
                   style={{
                     background: "var(--bg-card)",
                     borderColor:
@@ -1375,7 +1376,7 @@ export const SettingsPage: React.FC = () => {
 
               {/* Online Update Check & Release Notes Card */}
               <div
-                className="overflow-hidden rounded-[10px] border"
+                className="shrink-0 overflow-hidden rounded-[10px] border"
                 style={{
                   background: "var(--bg-card)",
                   borderColor: updateInfo?.hasUpdate ? "var(--accent-border)" : "var(--border-1)",
@@ -1617,7 +1618,7 @@ export const SettingsPage: React.FC = () => {
                             </div>
 
                             {updateProgress?.status === "error" && updateProgress.error && (
-                              <span className="text-[11.5px] text-[var(--danger)]">
+                              <span className="min-w-0 break-words text-[11.5px] text-[var(--danger)]">
                                 {updateProgress.error}
                               </span>
                             )}
@@ -1662,6 +1663,7 @@ export const SettingsPage: React.FC = () => {
               </div>
             </>
           )}
+          </div>
         </main>
       </div>
 

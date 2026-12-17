@@ -206,6 +206,11 @@ fn resolve_release_api_url() -> String {
     format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest")
 }
 
+fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost")
+}
+
 fn is_allowed_download_url(url: &str, allow_loopback: bool) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -214,12 +219,85 @@ fn is_allowed_download_url(url: &str, allow_loopback: bool) -> bool {
     if trimmed.starts_with("https://") {
         return true;
     }
-    if allow_loopback
-        && (trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost"))
-    {
+    if allow_loopback && is_loopback_url(trimmed) {
         return true;
     }
     false
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "连接或读取超时，请检查网络或代理节点速度".to_string();
+    }
+    let mut details: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !details.contains(&msg) {
+            details.push(msg);
+        }
+        cur = src.source();
+    }
+    if details.is_empty() {
+        err.to_string()
+    } else {
+        format!("{err} ({})", details.join(": "))
+    }
+}
+
+fn build_http_client(
+    target_url: &str,
+    connect_timeout: Duration,
+    total_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(t) = read_timeout {
+        builder = builder.read_timeout(t);
+    }
+    if is_loopback_url(target_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+/// Parses an HTTP `Content-Range` header such as `bytes 100-199/500` or `bytes 100-199/*`.
+/// Returns `(start, end, optional_total)`.
+fn parse_content_range(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+fn compute_file_sha256(path: &PathBuf) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法读取安装包进行校验: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .map_err(|e| format!("读取安装包校验失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn has_custom_api_override() -> bool {
@@ -252,10 +330,13 @@ pub async fn check_for_update_from_url(
     api_url: &str,
     current_version: &str,
 ) -> Result<UpdateCheckResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+    let client = build_http_client(
+        api_url,
+        Duration::from_secs(10),
+        Some(Duration::from_secs(20)),
+        None,
+    )
+    .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
     let resp = client
         .get(api_url)
@@ -268,7 +349,7 @@ pub async fn check_for_update_from_url(
             if e.is_timeout() {
                 "连接更新服务器超时，请检查网络或代理设置".to_string()
             } else {
-                format!("无法连接更新服务器: {e}")
+                format!("无法连接更新服务器: {}", format_reqwest_error(&e))
             }
         })?;
 
@@ -346,6 +427,22 @@ pub fn updates_temp_dir() -> PathBuf {
     std::env::temp_dir().join("PinTrans-Updates")
 }
 
+const MAX_DOWNLOAD_TOTAL_ATTEMPTS: usize = 10;
+const MAX_CONSECUTIVE_ZERO_PROGRESS_FAILURES: usize = 4;
+
+fn retry_backoff(consecutive_failures: usize, is_loopback: bool) -> Duration {
+    if is_loopback {
+        return Duration::from_millis(25);
+    }
+    let secs = match consecutive_failures {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 6,
+    };
+    Duration::from_secs(secs)
+}
+
 pub async fn download_installer_to_dir(
     download_url: &str,
     asset_name: &str,
@@ -362,66 +459,48 @@ pub async fn download_installer_to_dir(
 
     let final_path = dest_dir.join(&clean_name);
     let part_path = dest_dir.join(format!("{clean_name}.part"));
-    let _ = std::fs::remove_file(&part_path);
+    let loopback = is_loopback_url(download_url);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
-
-    let resp = client
-        .get(download_url)
-        .header("User-Agent", format!("PinTrans/{}", current_app_version()))
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包请求失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("下载服务器返回 HTTP {}", resp.status().as_u16()));
-    }
-
-    let content_len = resp.content_length();
-    let total = content_len.or(expected_size).unwrap_or(0);
-    let mut downloaded = 0u64;
-    let mut hasher = Sha256::new();
-    let mut file = std::fs::File::create(&part_path)
-        .map_err(|e| format!("无法创建安装包缓存文件: {e}"))?;
-    let mut stream = resp.bytes_stream();
-    let mut last_pct = 0u8;
-
-    on_progress(UpdateDownloadProgress {
-        percent: 0,
-        downloaded_bytes: 0,
-        total_bytes: total,
-        status: "downloading".to_string(),
-        error: None,
-    });
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("下载流中断: {e}"));
-            }
-        };
-        hasher.update(&bytes);
-        if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
-            drop(file);
+    // Resume from an existing incomplete .part file only when expected_size is known
+    // and the partial file is strictly smaller than expected_size.
+    let mut downloaded: u64 = match (expected_size.filter(|&s| s > 0), std::fs::metadata(&part_path)) {
+        (Some(exp), Ok(meta)) if meta.len() > 0 && meta.len() < exp => meta.len(),
+        _ => {
             let _ = std::fs::remove_file(&part_path);
-            return Err(format!("写入安装包失败: {e}"));
+            0
         }
-        downloaded += bytes.len() as u64;
+    };
 
+    // Use connect_timeout + per-chunk read_timeout instead of a total deadline,
+    // so slow but active proxy/CDN downloads are never killed prematurely.
+    let client = build_http_client(
+        download_url,
+        Duration::from_secs(20),
+        None,
+        Some(Duration::from_secs(30)),
+    )
+    .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let mut total: u64 = expected_size.unwrap_or(0);
+    let mut server_total_size: Option<u64> = None;
+    let mut last_pct: Option<u8> = None;
+    let mut attempt: usize = 0;
+    let mut consecutive_zero_progress: usize = 0;
+
+    let emit_downloading = |on_progress: &mut dyn FnMut(UpdateDownloadProgress),
+                            last_pct: &mut Option<u8>,
+                            downloaded: u64,
+                            total: u64,
+                            force: bool| {
         let pct = if total > 0 {
-            ((downloaded * 100) / total).min(99) as u8
-        } else {
+            ((downloaded.saturating_mul(100)) / total).min(99) as u8
+        } else if downloaded > 0 {
             50
+        } else {
+            0
         };
-
-        if pct != last_pct {
-            last_pct = pct;
+        if force || *last_pct != Some(pct) {
+            *last_pct = Some(pct);
             on_progress(UpdateDownloadProgress {
                 percent: pct,
                 downloaded_bytes: downloaded,
@@ -430,9 +509,179 @@ pub async fn download_installer_to_dir(
                 error: None,
             });
         }
-    }
+    };
 
-    drop(file);
+    loop {
+        attempt += 1;
+
+        let mut req = client
+            .get(download_url)
+            .header("User-Agent", format!("PinTrans/{}", current_app_version()));
+        if downloaded > 0 {
+            req = req.header("Range", format!("bytes={downloaded}-"));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                consecutive_zero_progress += 1;
+                if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS
+                    && consecutive_zero_progress < MAX_CONSECUTIVE_ZERO_PROGRESS_FAILURES
+                {
+                    tokio::time::sleep(retry_backoff(consecutive_zero_progress, loopback)).await;
+                    continue;
+                }
+                return Err(format!("下载安装包请求失败: {}", format_reqwest_error(&e)));
+            }
+        };
+
+        let status = resp.status();
+
+        // Handle 416 Range Not Satisfiable by discarding stale .part and restarting cleanly
+        if status.as_u16() == 416 && downloaded > 0 {
+            let _ = std::fs::remove_file(&part_path);
+            downloaded = 0;
+            last_pct = None;
+            if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS {
+                continue;
+            }
+            return Err("下载服务器返回 HTTP 416（断点位置失效）".to_string());
+        }
+
+        // Retry transient 429 / 5xx server errors
+        if status.as_u16() == 429 || status.is_server_error() {
+            consecutive_zero_progress += 1;
+            if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS
+                && consecutive_zero_progress < MAX_CONSECUTIVE_ZERO_PROGRESS_FAILURES
+            {
+                tokio::time::sleep(retry_backoff(consecutive_zero_progress, loopback)).await;
+                continue;
+            }
+            return Err(format!("下载服务器返回 HTTP {}", status.as_u16()));
+        }
+
+        if !status.is_success() {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("下载服务器返回 HTTP {}", status.as_u16()));
+        }
+
+        let resp_content_len = resp.content_length();
+        let mut file = if status.as_u16() == 206 && downloaded > 0 {
+            let valid_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+
+            match valid_range {
+                Some((start, _end, range_total)) if start == downloaded => {
+                    if let Some(rt) = range_total {
+                        server_total_size = Some(rt);
+                        total = rt;
+                    } else if let Some(cl) = resp_content_len {
+                        let computed = downloaded.saturating_add(cl);
+                        server_total_size = Some(computed);
+                        total = computed;
+                    } else if total == 0 {
+                        total = expected_size.unwrap_or(0);
+                    }
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("无法打开安装包续传缓存文件: {e}"))?
+                }
+                _ => {
+                    // Server returned unexpected Content-Range; restart cleanly from 0
+                    let _ = std::fs::remove_file(&part_path);
+                    downloaded = 0;
+                    last_pct = None;
+                    if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS {
+                        continue;
+                    }
+                    return Err("下载服务器返回异常的断点续传范围".to_string());
+                }
+            }
+        } else {
+            // 200 OK (fresh start or server ignored Range header)
+            downloaded = 0;
+            last_pct = None;
+            server_total_size = resp_content_len;
+            total = resp_content_len.or(expected_size).unwrap_or(0);
+            std::fs::File::create(&part_path)
+                .map_err(|e| format!("无法创建安装包缓存文件: {e}"))?
+        };
+
+        emit_downloading(&mut on_progress, &mut last_pct, downloaded, total, true);
+
+        let mut stream = resp.bytes_stream();
+        let mut bytes_this_attempt: u64 = 0;
+        let mut stream_err: Option<reqwest::Error> = None;
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("写入安装包失败: {e}"));
+            }
+            let len = bytes.len() as u64;
+            downloaded = downloaded.saturating_add(len);
+            bytes_this_attempt = bytes_this_attempt.saturating_add(len);
+            emit_downloading(&mut on_progress, &mut last_pct, downloaded, total, false);
+        }
+
+        let _ = std::io::Write::flush(&mut file);
+        drop(file);
+
+        if let Some(e) = stream_err {
+            if bytes_this_attempt > 0 {
+                consecutive_zero_progress = 0;
+            } else {
+                consecutive_zero_progress += 1;
+            }
+            if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS
+                && consecutive_zero_progress < MAX_CONSECUTIVE_ZERO_PROGRESS_FAILURES
+            {
+                tokio::time::sleep(retry_backoff(consecutive_zero_progress, loopback)).await;
+                continue;
+            }
+            // Keep .part on disk so the user's "Retry" button can resume from downloaded bytes.
+            return Err(format!("下载流中断: {}", format_reqwest_error(&e)));
+        }
+
+        // Detect silent premature EOF (stream ended before Content-Length bytes arrived)
+        let truncated_response = resp_content_len
+            .filter(|&cl| cl > 0)
+            .map(|cl| bytes_this_attempt < cl)
+            .unwrap_or(false);
+
+        if truncated_response {
+            if bytes_this_attempt > 0 {
+                consecutive_zero_progress = 0;
+            } else {
+                consecutive_zero_progress += 1;
+            }
+            if attempt < MAX_DOWNLOAD_TOTAL_ATTEMPTS
+                && consecutive_zero_progress < MAX_CONSECUTIVE_ZERO_PROGRESS_FAILURES
+            {
+                tokio::time::sleep(retry_backoff(consecutive_zero_progress, loopback)).await;
+                continue;
+            }
+            return Err(format!(
+                "下载流提前中断（已下载 {downloaded} / {} 字节，请点击重试继续续传）",
+                total.max(downloaded)
+            ));
+        }
+
+        break;
+    }
 
     on_progress(UpdateDownloadProgress {
         percent: 99,
@@ -453,7 +702,7 @@ pub async fn download_installer_to_dir(
                 "安装包大小校验失败（预期 {exp} 字节，实际 {downloaded} 字节）"
             ));
         }
-    } else if let Some(cl) = content_len.filter(|&s| s > 0) {
+    } else if let Some(cl) = server_total_size.filter(|&s| s > 0) {
         if downloaded != cl {
             let _ = std::fs::remove_file(&part_path);
             return Err(format!(
@@ -462,13 +711,14 @@ pub async fn download_installer_to_dir(
         }
     }
 
+    let sha256 = compute_file_sha256(&part_path)?;
+
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&part_path);
         format!("保存安装包失败: {e}")
     })?;
 
-    let sha256 = hex::encode(hasher.finalize());
     Ok((final_path, sha256))
 }
 
@@ -824,6 +1074,150 @@ mod tests {
         .expect_err("size mismatch must fail");
         assert!(err.contains("大小校验失败"));
         assert!(!tmp_dir.join("PinTrans_0.2.0_bad-setup.exe.part").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_content_range() {
+        assert_eq!(parse_content_range("bytes 0-99/200"), Some((0, 99, Some(200))));
+        assert_eq!(parse_content_range("bytes 1024-2047/*"), Some((1024, 2047, None)));
+        assert_eq!(parse_content_range("bytes 50-10/200"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+        assert_eq!(parse_content_range(""), None);
+    }
+
+    #[tokio::test]
+    async fn test_download_installer_resumes_after_mid_stream_drop() {
+        let payload: Vec<u8> = (0u8..=255).cycle().take(64 * 1024).collect();
+        let split_at = 24 * 1024;
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_server = payload.clone();
+        let saw_range = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let saw_range_clone = saw_range.clone();
+
+        std::thread::spawn(move || {
+            // Request 1: advertise full Content-Length, send partial bytes, then drop TCP socket
+            if let Ok((mut s1, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = s1.read(&mut req_buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    payload_server.len()
+                );
+                let _ = s1.write_all(head.as_bytes());
+                let _ = s1.write_all(&payload_server[..split_at]);
+                let _ = s1.flush();
+                drop(s1);
+            }
+            // Request 2: expect Range header and return 206 Partial Content for the remainder
+            if let Ok((mut s2, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let n = s2.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let range_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .map(|l| l.trim().to_string());
+                *saw_range_clone.lock().unwrap() = range_line;
+
+                let rest = &payload_server[split_at..];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    split_at,
+                    payload_server.len() - 1,
+                    payload_server.len(),
+                    rest.len()
+                );
+                let _ = s2.write_all(head.as_bytes());
+                let _ = s2.write_all(rest);
+                let _ = s2.flush();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pintrans_upd_resume_{}", uuid::Uuid::new_v4()));
+        let (saved_path, sha) = download_installer_to_dir(
+            &url,
+            "PinTrans_0.3.0_x64-setup.exe",
+            Some(payload.len() as u64),
+            &tmp_dir,
+            true,
+            |_| {},
+        )
+        .await
+        .expect("download should automatically resume and succeed");
+
+        assert_eq!(
+            saw_range
+                .lock()
+                .unwrap()
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase()),
+            Some(format!("range: bytes={split_at}-"))
+        );
+        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        assert_eq!(sha, expected_sha);
+        assert!(!tmp_dir.join("PinTrans_0.3.0_x64-setup.exe.part").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_installer_handles_416_stale_part_restart() {
+        let payload: Vec<u8> = b"MZ-fresh-installer-payload-1234567890".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pintrans_upd_416_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Pre-seed a smaller .part file so the first request includes Range
+        std::fs::write(tmp_dir.join("PinTrans_0.3.0_x64-setup.exe.part"), b"stale").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_server = payload.clone();
+
+        std::thread::spawn(move || {
+            // Request 1: reject Range with 416
+            if let Ok((mut s1, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = s1.read(&mut req_buf);
+                let head = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s1.write_all(head.as_bytes());
+                let _ = s1.flush();
+            }
+            // Request 2: full 200 OK
+            if let Ok((mut s2, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = s2.read(&mut req_buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_server.len()
+                );
+                let _ = s2.write_all(head.as_bytes());
+                let _ = s2.write_all(&payload_server);
+                let _ = s2.flush();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let (saved_path, sha) = download_installer_to_dir(
+            &url,
+            "PinTrans_0.3.0_x64-setup.exe",
+            Some(payload.len() as u64),
+            &tmp_dir,
+            true,
+            |_| {},
+        )
+        .await
+        .expect("416 should discard stale .part and restart cleanly");
+
+        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        assert_eq!(sha, expected_sha);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
