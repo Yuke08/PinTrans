@@ -106,7 +106,7 @@ export const SettingsPage: React.FC = () => {
   const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
 
   const [activePane, setActivePane] = useState<NavPane>("general");
-  const [appVersion, setAppVersion] = useState<string>("0.2.0");
+  const [appVersion, setAppVersion] = useState<string>("0.3.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
