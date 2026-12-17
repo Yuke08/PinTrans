@@ -71,6 +71,7 @@ export interface CaptureMetadata {
   primaryScale: number;
   cursorX?: number;
   cursorY?: number;
+  sharedBufferGen?: number | null;
   monitors: MonitorInfo[];
   windows: DetectedWindow[];
 }

@@ -55,6 +55,16 @@ async fn capture_frame_ready(app: AppHandle, session_id: Option<String>) {
 }
 
 #[tauri::command]
+async fn capture_overlay_mounted(app: AppHandle) {
+    window_mgr::on_capture_overlay_mounted(&app).await;
+}
+
+#[tauri::command]
+async fn capture_prewarm_done(app: AppHandle) {
+    window_mgr::finish_capture_prewarm(&app).await;
+}
+
+#[tauri::command]
 async fn pin_standby_ready(app: AppHandle, label: String) {
     window_mgr::mark_standby_pin_ready(&app, &label);
 }
@@ -85,10 +95,10 @@ fn get_capture_image(state: State<AppState>) -> Result<Response, String> {
     let session = guard
         .as_ref()
         .ok_or_else(|| "No active capture session".to_string())?;
-    Ok(Response::new(session.bmp_bytes.clone()))
+    Ok(Response::new(session.build_bmp32_bytes()))
 }
 
-/// Fast path: crops directly from the in-memory Win32 capture buffer and creates a pin
+/// Fast path: crops directly from the in-memory capture buffer and creates a pin
 /// without JS canvas.toBlob, Base64 encoding, or large IPC payloads.
 #[tauri::command]
 async fn create_pin_from_capture(
@@ -107,22 +117,13 @@ async fn create_pin_from_capture(
         (
             session.meta.origin_x,
             session.meta.origin_y,
-            session.crop_region_bgr24(x, y, width, height)?,
+            session.crop_region_bgra32(x, y, width, height)?,
         )
     };
 
-    let (bgr, cw, ch, stride) = crop_result;
+    let (bgra, cw, ch) = crop_result;
     let png_bytes = tokio::task::spawn_blocking(move || {
-        let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
-        for row in 0..(ch as usize) {
-            let src_row = &bgr[row * stride..row * stride + (cw as usize) * 3];
-            let dst_row = &mut rgb[row * (cw as usize) * 3..(row + 1) * (cw as usize) * 3];
-            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-            }
-        }
+        let rgb = system::bgra32_to_rgb24(&bgra, cw, ch);
         system::encode_rgb24_to_png(&rgb, cw, ch)
     })
     .await
@@ -139,7 +140,7 @@ async fn create_pin_from_capture(
     )
 }
 
-/// Fast path: crops directly from the in-memory Win32 capture buffer and copies CF_DIB + PNG
+/// Fast path: crops directly from the in-memory capture buffer and copies CF_DIB + PNG
 /// to the Windows clipboard, then dismisses the capture overlay.
 #[tauri::command]
 async fn copy_capture_region(
@@ -150,15 +151,15 @@ async fn copy_capture_region(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    let (bgr, cw, ch, stride) = {
+    let (bgra, cw, ch) = {
         let guard = state.capture.read();
         let session = guard
             .as_ref()
             .ok_or_else(|| "No active capture session".to_string())?;
-        session.crop_region_bgr24(x, y, width, height)?
+        session.crop_region_bgra32(x, y, width, height)?
     };
 
-    tokio::task::spawn_blocking(move || system::copy_bgr24_region_to_clipboard(&bgr, cw, ch, stride))
+    tokio::task::spawn_blocking(move || system::copy_bgra32_region_to_clipboard(&bgra, cw, ch))
         .await
         .map_err(|e| format!("Clipboard task panicked: {e}"))??;
 
@@ -176,25 +177,16 @@ async fn save_capture_region(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    let (bgr, cw, ch, stride) = {
+    let (bgra, cw, ch) = {
         let guard = state.capture.read();
         let session = guard
             .as_ref()
             .ok_or_else(|| "No active capture session".to_string())?;
-        session.crop_region_bgr24(x, y, width, height)?
+        session.crop_region_bgra32(x, y, width, height)?
     };
 
     tokio::task::spawn_blocking(move || {
-        let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
-        for row in 0..(ch as usize) {
-            let src_row = &bgr[row * stride..row * stride + (cw as usize) * 3];
-            let dst_row = &mut rgb[row * (cw as usize) * 3..(row + 1) * (cw as usize) * 3];
-            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-            }
-        }
+        let rgb = system::bgra32_to_rgb24(&bgra, cw, ch);
         let png = system::encode_rgb24_to_png(&rgb, cw, ch)?;
         system::save_png_to_file(&path, &png)
     })
@@ -557,12 +549,13 @@ pub fn run() {
                 let guard = state.capture.read();
                 if let Some(session) = guard.as_ref() {
                     if req_id.is_empty() || session.meta.session_id == req_id {
+                        let body = session.build_bmp32_bytes();
                         return HttpResponse::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "image/bmp")
                             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                             .header(header::CACHE_CONTROL, "private, max-age=3600")
-                            .body(session.bmp_bytes.clone())
+                            .body(body)
                             .unwrap();
                     }
                 }
@@ -641,6 +634,8 @@ pub fn run() {
             trigger_capture,
             dismiss_capture,
             capture_frame_ready,
+            capture_overlay_mounted,
+            capture_prewarm_done,
             pin_standby_ready,
             pin_frame_ready,
             show_pin_context_menu,
@@ -691,6 +686,7 @@ mod tests {
 
     #[test]
     fn test_win32_virtual_screen_capture_and_window_detection() {
+        capture::prewarm_dxgi();
         let session = capture::capture_virtual_screen("normal".to_string(), None)
             .expect("Win32 virtual screen capture should succeed");
         assert!(session.meta.width > 0 && session.meta.height > 0);
@@ -710,13 +706,14 @@ mod tests {
             filtered.meta.windows.iter().all(|w| w.hwnd != first_hwnd),
             "skip_hwnd should exclude only the capture overlay HWND"
         );
-        assert_eq!(&session.bmp_bytes[..2], b"BM");
+        let bmp_bytes = session.build_bmp32_bytes();
+        assert_eq!(&bmp_bytes[..2], b"BM");
         assert_eq!(
-            session.bmp_bytes.len(),
+            bmp_bytes.len(),
             capture::BMP_HEADER_SIZE
-                + capture::bmp24_stride(session.meta.width) * (session.meta.height as usize)
+                + (session.meta.width as usize) * (session.meta.height as usize) * 4
         );
-        let png_bytes = session.encode_png().expect("BMP24->PNG encode must succeed");
+        let png_bytes = session.encode_png().expect("BGRA32->PNG encode must succeed");
         assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let decoded = image::load_from_memory(&png_bytes).expect("PNG must decode");
         assert_eq!(decoded.width(), session.meta.width);

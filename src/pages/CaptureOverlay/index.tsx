@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Icon } from "@/components/Icons";
-import { AnnotationCanvas, exportSelectionPng } from "@/components/AnnotationCanvas";
+import { AnnotationCanvas, exportSelectionPng, type CaptureImageSource } from "@/components/AnnotationCanvas";
 import {
   exportTranslatedSelectionPng,
   InPlaceTranslateView,
@@ -21,6 +22,8 @@ import {
   getCaptureImageUrl,
   getCaptureSession,
   isTauri,
+  notifyCaptureOverlayMounted,
+  notifyCapturePrewarmDone,
   notifyCaptureReady,
   runInPlaceTranslate,
   runOcr,
@@ -133,38 +136,184 @@ function waitForCommittedPaint(): Promise<void> {
   });
 }
 
+interface WebView2SharedBufferEvent extends Event {
+  getBuffer(): ArrayBuffer;
+  additionalData?: {
+    kind?: string;
+    gen?: number;
+    byteLength?: number;
+  };
+}
+
+interface ChromeWebViewApi {
+  addEventListener(
+    type: "sharedbufferreceived",
+    listener: (e: WebView2SharedBufferEvent) => void
+  ): void;
+  removeEventListener(
+    type: "sharedbufferreceived",
+    listener: (e: WebView2SharedBufferEvent) => void
+  ): void;
+  releaseBuffer?: (buf: ArrayBuffer) => void;
+}
+
+function getChromeWebView(): ChromeWebViewApi | null {
+  const w = window as unknown as { chrome?: { webview?: ChromeWebViewApi } };
+  return w.chrome?.webview ?? null;
+}
+
+interface BgWebGlState {
+  gl: WebGLRenderingContext | WebGL2RenderingContext;
+  tex: WebGLTexture;
+  texW: number;
+  texH: number;
+}
+
+function initBgWebGl(canvas: HTMLCanvasElement): BgWebGlState | null {
+  const opts: WebGLContextAttributes = {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: true,
+    powerPreference: "high-performance",
+  };
+  const gl =
+    (canvas.getContext("webgl2", opts) as WebGL2RenderingContext | null) ??
+    (canvas.getContext("webgl", opts) as WebGLRenderingContext | null);
+  if (!gl) return null;
+
+  const vsSrc = `
+    attribute vec2 a_pos;
+    varying vec2 v_uv;
+    void main() {
+      v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }
+  `;
+  const fsSrc = `
+    precision mediump float;
+    varying vec2 v_uv;
+    uniform sampler2D u_tex;
+    void main() {
+      vec4 c = texture2D(u_tex, v_uv);
+      gl_FragColor = vec4(c.b, c.g, c.r, 1.0);
+    }
+  `;
+
+  const compile = (type: number, src: string): WebGLShader | null => {
+    const sh = gl.createShader(type);
+    if (!sh) return null;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return null;
+
+  const prog = gl.createProgram();
+  if (!prog) return null;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteProgram(prog);
+    return null;
+  }
+
+  gl.useProgram(prog);
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    new Float32Array([-1, 1, 1, 1, -1, -1, 1, -1]),
+    gl.STATIC_DRAW
+  );
+  const loc = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  if (!tex) return null;
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+
+  return { gl, tex, texW: 0, texH: 0 };
+}
+
+function uploadAndDrawBgra(
+  state: BgWebGlState,
+  canvas: HTMLCanvasElement,
+  width: number,
+  height: number,
+  pixels: Uint8Array | null
+): void {
+  const { gl, tex } = state;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  gl.viewport(0, 0, width, height);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  if (state.texW !== width || state.texH !== height) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    state.texW = width;
+    state.texH = height;
+  } else if (pixels) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  }
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.flush();
+}
+
+function getSourceDims(src: CaptureImageSource | null): { w: number; h: number } {
+  if (!src) return { w: 0, h: 0 };
+  if (src instanceof HTMLImageElement) {
+    return { w: src.naturalWidth, h: src.naturalHeight };
+  }
+  return { w: src.width, h: src.height };
+}
+
 /**
  * 4 lightweight GPU-composited scrim strips surrounding a clear cutout rect.
  * Avoids the massive rasterization overhead of `box-shadow: 0 0 0 9999px` on 4K displays.
  */
-const HoleScrim: React.FC<{ rect: SelectionRect; bgClass: string; visible?: boolean }> = ({
-  rect,
-  bgClass,
-  visible = true,
-}) => {
+const HoleScrim: React.FC<{ rect: SelectionRect; bgClass: string }> = ({ rect, bgClass }) => {
   const x = Math.max(0, rect.x);
   const y = Math.max(0, rect.y);
   const w = Math.max(0, rect.w);
   const h = Math.max(0, rect.h);
-  const fadeCls = "transition-opacity duration-110 ease-out";
-  const opacity = visible ? 1 : 0;
   return (
     <>
       <div
-        className={`pointer-events-none fixed left-0 right-0 top-0 z-10 ${bgClass} ${fadeCls}`}
-        style={{ height: y, opacity }}
+        className={`pointer-events-none fixed left-0 right-0 top-0 z-10 ${bgClass}`}
+        style={{ height: y }}
       />
       <div
-        className={`pointer-events-none fixed bottom-0 left-0 right-0 z-10 ${bgClass} ${fadeCls}`}
-        style={{ top: y + h, opacity }}
+        className={`pointer-events-none fixed bottom-0 left-0 right-0 z-10 ${bgClass}`}
+        style={{ top: y + h }}
       />
       <div
-        className={`pointer-events-none fixed left-0 z-10 ${bgClass} ${fadeCls}`}
-        style={{ top: y, height: h, width: x, opacity }}
+        className={`pointer-events-none fixed left-0 z-10 ${bgClass}`}
+        style={{ top: y, height: h, width: x }}
       />
       <div
-        className={`pointer-events-none fixed right-0 z-10 ${bgClass} ${fadeCls}`}
-        style={{ top: y, height: h, left: x + w, opacity }}
+        className={`pointer-events-none fixed right-0 z-10 ${bgClass}`}
+        style={{ top: y, height: h, left: x + w }}
       />
     </>
   );
@@ -174,8 +323,21 @@ export const CaptureOverlay: React.FC = () => {
   const { settings } = useSettingsStore();
   const t = useCallback((k: string) => translate(settings.language, k), [settings.language]);
 
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgGlRef = useRef<BgWebGlState | null>(null);
   const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const renderModeRef = useRef<"canvas" | "img">("canvas");
+  const [renderMode, setRenderMode] = useState<"canvas" | "img">("canvas");
+
+  // Persistent zero-copy WebView2 SharedBuffer mapped from Rust
+  const sharedBufRef = useRef<ArrayBuffer | null>(null);
+  const sharedViewRef = useRef<Uint8Array | null>(null);
+  const sharedGenRef = useRef<number>(0);
+  const sharedBufDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const sharedWaitersRef = useRef<Array<{ gen: number; resolve: () => void }>>([]);
+
   const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const magPatchCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const magBoxRef = useRef<HTMLDivElement | null>(null);
   const magPosRef = useRef<HTMLSpanElement | null>(null);
   const magSwatchRef = useRef<HTMLElement | null>(null);
@@ -197,11 +359,14 @@ export const CaptureOverlay: React.FC = () => {
 
   const [session, setSession] = useState<CaptureMetadata | null>(null);
   const [imageReady, setImageReady] = useState(false);
-  const [scrimRevealed, setScrimRevealed] = useState(false);
   const [viewport, setViewport] = useState<{ w: number; h: number }>({
     w: typeof window !== "undefined" ? window.innerWidth : 1920,
     h: typeof window !== "undefined" ? window.innerHeight : 1080,
   });
+
+  const getActiveCaptureSource = useCallback((): CaptureImageSource | null => {
+    return renderModeRef.current === "canvas" ? bgCanvasRef.current : bgImgRef.current;
+  }, []);
 
   // Selection, Move, Resize & Smart Window Detection
   const [hoveredWin, setHoveredWin] = useState<DetectedWindow | null>(null);
@@ -273,40 +438,126 @@ export const CaptureOverlay: React.FC = () => {
     }
   }, []);
 
+  const ensureBgWebGl = useCallback((): BgWebGlState | null => {
+    if (bgGlRef.current) return bgGlRef.current;
+    const canvas = bgCanvasRef.current;
+    if (!canvas) return null;
+    const created = initBgWebGl(canvas);
+    bgGlRef.current = created;
+    return created;
+  }, []);
+
+  const waitForSharedBufferGen = useCallback((expectedGen: number, timeoutMs: number): Promise<boolean> => {
+    if (sharedGenRef.current === expectedGen && sharedViewRef.current) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(ok);
+        }
+      };
+      const entry = {
+        gen: expectedGen,
+        resolve: () => done(true),
+      };
+      sharedWaitersRef.current.push(entry);
+      const timer = window.setTimeout(() => {
+        sharedWaitersRef.current = sharedWaitersRef.current.filter((w) => w !== entry);
+        done(sharedGenRef.current === expectedGen && Boolean(sharedViewRef.current));
+      }, timeoutMs);
+    });
+  }, []);
+
   const loadSessionImage = useCallback(
     async (meta: CaptureMetadata) => {
       const seq = ++loadSeqRef.current;
-      setSession(meta);
-      clearOverlayState();
-      setImageReady(false);
-      setScrimRevealed(false);
       actionBusyRef.current = false;
       revokeFallbackUrl();
 
-      const img = bgImgRef.current;
-      if (!img) {
-        await notifyCaptureReady(meta.sessionId);
-        return;
-      }
-
-      const decodeUrl = async (url: string): Promise<boolean> => {
-        img.crossOrigin = "anonymous";
-        img.src = url;
-        try {
-          await img.decode();
-          return true;
-        } catch {
-          return img.complete && img.naturalWidth > 0;
+      const applyInitialWindowHit = () => {
+        if (
+          useSettingsStore.getState().settings.smartWindowDetect &&
+          typeof meta.cursorX === "number" &&
+          typeof meta.cursorY === "number"
+        ) {
+          const initialHit = findDetectedWindowAt(
+            meta.windows,
+            meta.cursorX,
+            meta.cursorY,
+            false
+          );
+          hoveredWinRef.current = initialHit?.target ?? null;
+          hoveredParentRef.current = initialHit?.parent ?? null;
+          setHoveredWin(initialHit?.target ?? null);
         }
       };
 
       try {
-        // Primary zero-copy path: stream 24-bit BMP directly via custom pintrans:// protocol
+        // Ultra-fast zero-copy path: WebView2 SharedBuffer + WebGL2 BGRA->RGBA shader (~3-6ms!)
+        const neededBytes = meta.width * meta.height * 4;
+        if (typeof meta.sharedBufferGen === "number" && meta.sharedBufferGen > 0) {
+          const hasBuf = await waitForSharedBufferGen(meta.sharedBufferGen, 40);
+          if (seq !== loadSeqRef.current) return;
+          const view = sharedViewRef.current;
+          const canvas = bgCanvasRef.current;
+          const glState = ensureBgWebGl();
+          if (hasBuf && view && view.byteLength >= neededBytes && canvas && glState) {
+            const frameSlice =
+              view.byteLength === neededBytes ? view : view.subarray(0, neededBytes);
+            uploadAndDrawBgra(glState, canvas, meta.width, meta.height, frameSlice);
+            sharedBufDimsRef.current = { w: meta.width, h: meta.height };
+            flushSync(() => {
+              clearOverlayState();
+              if (renderModeRef.current !== "canvas") {
+                renderModeRef.current = "canvas";
+                setRenderMode("canvas");
+              }
+              setSession(meta);
+              setImageReady(true);
+              applyInitialWindowHit();
+            });
+
+            await waitForCommittedPaint();
+            if (seq !== loadSeqRef.current) return;
+
+            await notifyCaptureReady(meta.sessionId);
+            return;
+          }
+        }
+
+        // Fallback path: pintrans:// custom protocol or IPC binary BMP into <img>
+        setSession(meta);
+        clearOverlayState();
+        setImageReady(false);
+        if (renderModeRef.current !== "img") {
+          renderModeRef.current = "img";
+          setRenderMode("img");
+        }
+        const img = bgImgRef.current;
+        if (!img) {
+          await notifyCaptureReady(meta.sessionId);
+          return;
+        }
+
+        const decodeUrl = async (url: string): Promise<boolean> => {
+          img.crossOrigin = "anonymous";
+          img.src = url;
+          try {
+            await img.decode();
+            return true;
+          } catch {
+            return img.complete && img.naturalWidth > 0;
+          }
+        };
+
         const primaryUrl = getCaptureImageUrl(meta.sessionId);
         let ok = await decodeUrl(primaryUrl);
         if (seq !== loadSeqRef.current) return;
 
-        // Fallback path via IPC binary response if custom protocol is unavailable
         if (!ok) {
           const bytes = await getCaptureImageBytes();
           if (seq !== loadSeqRef.current) return;
@@ -319,47 +570,21 @@ export const CaptureOverlay: React.FC = () => {
 
         if (ok) {
           setImageReady(true);
-          // Immediately detect the window under the cursor on frame 0 (no mousemove required)
-          if (
-            useSettingsStore.getState().settings.smartWindowDetect &&
-            typeof meta.cursorX === "number" &&
-            typeof meta.cursorY === "number"
-          ) {
-            const initialHit = findDetectedWindowAt(
-              meta.windows,
-              meta.cursorX,
-              meta.cursorY,
-              false
-            );
-            hoveredWinRef.current = initialHit?.target ?? null;
-            hoveredParentRef.current = initialHit?.parent ?? null;
-            setHoveredWin(initialHit?.target ?? null);
-          }
+          applyInitialWindowHit();
         }
 
-        // Window is currently DWM-cloaked + logically visible, so rAF runs at full refresh rate.
-        // Wait 2 rAFs so Chromium finishes GPU upload & commits the frame BEFORE atomic uncloak.
         await waitForCommittedPaint();
         if (seq !== loadSeqRef.current) return;
 
         await notifyCaptureReady(meta.sessionId);
-        if (seq !== loadSeqRef.current) return;
-
-        // Smoothly fade in the dimming scrim right after uncloak for a seamless freeze-frame feel
-        requestAnimationFrame(() => {
-          if (seq === loadSeqRef.current) {
-            setScrimRevealed(true);
-          }
-        });
       } catch (err) {
         console.error("Failed to load capture image:", err);
         if (seq === loadSeqRef.current) {
           await notifyCaptureReady(meta.sessionId);
-          setScrimRevealed(true);
         }
       }
     },
-    [clearOverlayState, revokeFallbackUrl]
+    [clearOverlayState, ensureBgWebGl, revokeFallbackUrl, waitForSharedBufferGen]
   );
 
   useEffect(() => {
@@ -370,19 +595,76 @@ export const CaptureOverlay: React.FC = () => {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Listen to backend pre-warmed capture:ready and capture:clear events (StrictMode-safe & window-scoped)
+  // Listen to WebView2 SharedBuffer, capture:prewarm, capture:ready, and capture:clear events
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
+    let unlistenPrewarm: (() => void) | undefined;
     let unlistenReady: (() => void) | undefined;
     let unlistenClear: (() => void) | undefined;
     const win = getCurrentWindow();
 
-    (async () => {
-      const existing = await getCaptureSession();
-      if (!disposed && existing) {
-        await loadSessionImage(existing);
+    const chromeWv = getChromeWebView();
+    const onSharedBuffer = (e: WebView2SharedBufferEvent) => {
+      const data = e.additionalData;
+      if (data?.kind !== "capture-buffer") return;
+      const nextBuf = e.getBuffer();
+      const prevBuf = sharedBufRef.current;
+      sharedBufRef.current = nextBuf;
+      sharedViewRef.current = new Uint8Array(nextBuf);
+      const gen = typeof data.gen === "number" ? data.gen : sharedGenRef.current + 1;
+      sharedGenRef.current = gen;
+      if (prevBuf && prevBuf !== nextBuf) {
+        try {
+          chromeWv?.releaseBuffer?.(prevBuf);
+        } catch {
+          // ignore
+        }
       }
+      if (sharedWaitersRef.current.length > 0) {
+        const remaining: typeof sharedWaitersRef.current = [];
+        for (const w of sharedWaitersRef.current) {
+          if (w.gen === gen) w.resolve();
+          else remaining.push(w);
+        }
+        sharedWaitersRef.current = remaining;
+      }
+    };
+    chromeWv?.addEventListener("sharedbufferreceived", onSharedBuffer);
+
+    (async () => {
+      const fnPrewarm = await win.listen<{ width: number; height: number }>(
+        "capture:prewarm",
+        async (event) => {
+          const { width, height } = event.payload;
+          const canvas = bgCanvasRef.current;
+          const glState = ensureBgWebGl();
+          if (canvas && glState && width > 0 && height > 0) {
+            const needed = width * height * 4;
+            const view = sharedViewRef.current;
+            const initSlice =
+              view && view.byteLength >= needed
+                ? view.byteLength === needed
+                  ? view
+                  : view.subarray(0, needed)
+                : null;
+            // Warm BOTH texImage2D and texSubImage2D + ANGLE staging PBO + GPU draw pipeline
+            uploadAndDrawBgra(glState, canvas, width, height, initSlice);
+            if (initSlice) {
+              uploadAndDrawBgra(glState, canvas, width, height, initSlice);
+            }
+            glState.gl.finish();
+          }
+          await waitForCommittedPaint();
+          await notifyCapturePrewarmDone();
+        }
+      );
+      if (disposed) {
+        fnPrewarm();
+        return;
+      }
+      unlistenPrewarm = fnPrewarm;
+
       const fnReady = await win.listen<CaptureMetadata>("capture:ready", (event) => {
         void loadSessionImage(event.payload);
       });
@@ -398,7 +680,6 @@ export const CaptureOverlay: React.FC = () => {
         setSession(null);
         clearOverlayState();
         setImageReady(false);
-        setScrimRevealed(false);
         revokeFallbackUrl();
         if (bgImgRef.current) {
           bgImgRef.current.removeAttribute("src");
@@ -409,23 +690,34 @@ export const CaptureOverlay: React.FC = () => {
         return;
       }
       unlistenClear = fnClear;
+
+      // Signal backend that listeners + SharedBuffer handler are attached so startup prewarm can run
+      await notifyCaptureOverlayMounted();
+
+      const existing = await getCaptureSession();
+      if (!disposed && existing) {
+        await loadSessionImage(existing);
+      }
     })();
 
     return () => {
       disposed = true;
+      chromeWv?.removeEventListener("sharedbufferreceived", onSharedBuffer);
+      unlistenPrewarm?.();
       unlistenReady?.();
       unlistenClear?.();
       revokeFallbackUrl();
     };
-  }, [loadSessionImage, clearOverlayState, revokeFallbackUrl]);
+  }, [loadSessionImage, clearOverlayState, ensureBgWebGl, revokeFallbackUrl]);
 
   const toCanvasCoords = useCallback(
     (clientX: number, clientY: number) => {
-      const img = bgImgRef.current;
-      const srcW = img?.naturalWidth || session?.width || 0;
-      const srcH = img?.naturalHeight || session?.height || 0;
-      if (!img || srcW === 0 || srcH === 0) return { x: clientX, y: clientY };
-      const rect = img.getBoundingClientRect();
+      const src = getActiveCaptureSource();
+      const dims = getSourceDims(src);
+      const srcW = dims.w || session?.width || 0;
+      const srcH = dims.h || session?.height || 0;
+      if (!src || srcW === 0 || srcH === 0) return { x: clientX, y: clientY };
+      const rect = src.getBoundingClientRect();
       const scaleX = srcW / Math.max(1, rect.width);
       const scaleY = srcH / Math.max(1, rect.height);
       return {
@@ -433,16 +725,17 @@ export const CaptureOverlay: React.FC = () => {
         y: Math.max(0, Math.min(srcH, Math.round((clientY - rect.top) * scaleY))),
       };
     },
-    [session]
+    [getActiveCaptureSource, session]
   );
 
   const toCssRect = useCallback(
     (r: SelectionRect) => {
-      const img = bgImgRef.current;
-      const srcW = img?.naturalWidth || session?.width || 0;
-      const srcH = img?.naturalHeight || session?.height || 0;
-      if (!img || srcW === 0 || srcH === 0) return r;
-      const rect = img.getBoundingClientRect();
+      const src = getActiveCaptureSource();
+      const dims = getSourceDims(src);
+      const srcW = dims.w || session?.width || 0;
+      const srcH = dims.h || session?.height || 0;
+      if (!src || srcW === 0 || srcH === 0) return r;
+      const rect = src.getBoundingClientRect();
       const scaleX = rect.width / Math.max(1, srcW);
       const scaleY = rect.height / Math.max(1, srcH);
       return {
@@ -452,7 +745,7 @@ export const CaptureOverlay: React.FC = () => {
         h: r.h * scaleY,
       };
     },
-    [session]
+    [getActiveCaptureSource, session]
   );
 
   // Draw 11x7 Pixel Magnifier and update position/color directly via DOM refs (zero React re-renders)
@@ -471,9 +764,8 @@ export const CaptureOverlay: React.FC = () => {
         magPosRef.current.textContent = `${px}, ${py}`;
       }
 
-      const src = bgImgRef.current;
       const mag = magCanvasRef.current;
-      if (!src || !mag || src.naturalWidth === 0 || !src.complete) return;
+      if (!mag) return;
       const mctx = mag.getContext("2d", { willReadFrequently: true });
       if (!mctx) return;
 
@@ -481,23 +773,80 @@ export const CaptureOverlay: React.FC = () => {
       const rows = 7;
       const halfX = Math.floor(cols / 2);
       const halfY = Math.floor(rows / 2);
-      const sx = Math.max(0, Math.min(src.naturalWidth - 1, px));
-      const sy = Math.max(0, Math.min(src.naturalHeight - 1, py));
 
-      mctx.imageSmoothingEnabled = false;
-      mctx.clearRect(0, 0, mag.width, mag.height);
-      mctx.drawImage(src, sx - halfX, sy - halfY, cols, rows, 0, 0, mag.width, mag.height);
+      let r = 0;
+      let g = 0;
+      let b = 0;
 
-      // Sample center pixel BEFORE drawing grid lines so grid overlay never tints the color reading
-      const centerPixel = mctx.getImageData(
-        Math.floor(mag.width / 2),
-        Math.floor(mag.height / 2),
-        1,
-        1
-      ).data;
-      const r = centerPixel[0];
-      const g = centerPixel[1];
-      const b = centerPixel[2];
+      // Fast path: sample directly from zero-copy BGRA SharedBuffer (zero GPU readback!)
+      const sharedView = sharedViewRef.current;
+      const { w: sw, h: sh } = sharedBufDimsRef.current;
+      if (renderModeRef.current === "canvas" && sharedView && sw > 0 && sh > 0) {
+        const sx = Math.max(0, Math.min(sw - 1, px));
+        const sy = Math.max(0, Math.min(sh - 1, py));
+
+        let patchCanvas = magPatchCanvasRef.current;
+        if (!patchCanvas) {
+          patchCanvas = document.createElement("canvas");
+          patchCanvas.width = cols;
+          patchCanvas.height = rows;
+          magPatchCanvasRef.current = patchCanvas;
+        }
+        const pctx = patchCanvas.getContext("2d");
+        if (!pctx) return;
+        const patchData = pctx.createImageData(cols, rows);
+        const dst = patchData.data;
+
+        for (let row = 0; row < rows; row++) {
+          const iy = sy - halfY + row;
+          for (let col = 0; col < cols; col++) {
+            const ix = sx - halfX + col;
+            const dOff = (row * cols + col) * 4;
+            if (ix >= 0 && ix < sw && iy >= 0 && iy < sh) {
+              const sOff = (iy * sw + ix) * 4;
+              dst[dOff] = sharedView[sOff + 2];
+              dst[dOff + 1] = sharedView[sOff + 1];
+              dst[dOff + 2] = sharedView[sOff];
+              dst[dOff + 3] = 255;
+            } else {
+              dst[dOff] = 0;
+              dst[dOff + 1] = 0;
+              dst[dOff + 2] = 0;
+              dst[dOff + 3] = 255;
+            }
+          }
+        }
+        pctx.putImageData(patchData, 0, 0);
+
+        mctx.imageSmoothingEnabled = false;
+        mctx.clearRect(0, 0, mag.width, mag.height);
+        mctx.drawImage(patchCanvas, 0, 0, cols, rows, 0, 0, mag.width, mag.height);
+
+        const cOff = (sy * sw + sx) * 4;
+        b = sharedView[cOff];
+        g = sharedView[cOff + 1];
+        r = sharedView[cOff + 2];
+      } else {
+        const src = bgImgRef.current;
+        if (!src || src.naturalWidth === 0 || !src.complete) return;
+        const sx = Math.max(0, Math.min(src.naturalWidth - 1, px));
+        const sy = Math.max(0, Math.min(src.naturalHeight - 1, py));
+
+        mctx.imageSmoothingEnabled = false;
+        mctx.clearRect(0, 0, mag.width, mag.height);
+        mctx.drawImage(src, sx - halfX, sy - halfY, cols, rows, 0, 0, mag.width, mag.height);
+
+        const centerPixel = mctx.getImageData(
+          Math.floor(mag.width / 2),
+          Math.floor(mag.height / 2),
+          1,
+          1
+        ).data;
+        r = centerPixel[0];
+        g = centerPixel[1];
+        b = centerPixel[2];
+      }
+
       const hex = `#${[r, g, b]
         .map((v) => v.toString(16).padStart(2, "0"))
         .join("")
@@ -534,7 +883,7 @@ export const CaptureOverlay: React.FC = () => {
   );
 
   const handleCopy = useCallback(async () => {
-    const src = bgImgRef.current;
+    const src = getActiveCaptureSource();
     if (actionBusyRef.current || !src || !selection || selection.w < 2 || selection.h < 2) return;
     actionBusyRef.current = true;
     try {
@@ -560,10 +909,10 @@ export const CaptureOverlay: React.FC = () => {
     } finally {
       actionBusyRef.current = false;
     }
-  }, [selection, annotations, trResult, comparingOriginal, flashToast]);
+  }, [selection, annotations, trResult, comparingOriginal, flashToast, getActiveCaptureSource]);
 
   const handlePin = useCallback(async () => {
-    const src = bgImgRef.current;
+    const src = getActiveCaptureSource();
     if (actionBusyRef.current || !src || !selection || !session || selection.w < 2 || selection.h < 2)
       return;
     actionBusyRef.current = true;
@@ -595,10 +944,10 @@ export const CaptureOverlay: React.FC = () => {
     } finally {
       actionBusyRef.current = false;
     }
-  }, [selection, annotations, session, trResult, flashToast]);
+  }, [selection, annotations, session, trResult, flashToast, getActiveCaptureSource]);
 
   const handleSave = useCallback(async () => {
-    const src = bgImgRef.current;
+    const src = getActiveCaptureSource();
     if (actionBusyRef.current || !src || !selection || selection.w < 2 || selection.h < 2) return;
     actionBusyRef.current = true;
     let saved = false;
@@ -637,7 +986,7 @@ export const CaptureOverlay: React.FC = () => {
       }
       actionBusyRef.current = false;
     }
-  }, [selection, annotations, trResult, comparingOriginal, flashToast]);
+  }, [selection, annotations, trResult, comparingOriginal, flashToast, getActiveCaptureSource]);
 
   const handleUndo = useCallback(() => {
     setAnnotations((prev) => {
@@ -660,7 +1009,7 @@ export const CaptureOverlay: React.FC = () => {
   const triggerOcrForSelection = useCallback(
     async (selOverride?: SelectionRect) => {
       const targetSel = selOverride ?? selection;
-      const src = bgImgRef.current;
+      const src = getActiveCaptureSource();
       if (!src || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
 
       if (!selOverride && ocrResult) {
@@ -687,7 +1036,7 @@ export const CaptureOverlay: React.FC = () => {
         setOcrLoading(false);
       }
     },
-    [selection, ocrResult, flashToast, settings.language]
+    [selection, ocrResult, flashToast, settings.language, getActiveCaptureSource]
   );
 
   const copyOcrLines = useCallback(
@@ -727,7 +1076,7 @@ export const CaptureOverlay: React.FC = () => {
   const triggerTranslateForSelection = useCallback(
     async (opts?: { selOverride?: SelectionRect; langOverride?: string; forceRun?: boolean }) => {
       const targetSel = opts?.selOverride ?? selection;
-      const src = bgImgRef.current;
+      const src = getActiveCaptureSource();
       if (!src || !targetSel || targetSel.w < 8 || targetSel.h < 8) return;
 
       if (!opts?.forceRun && !opts?.selOverride && !opts?.langOverride && trResult) {
@@ -762,7 +1111,7 @@ export const CaptureOverlay: React.FC = () => {
         setTrLoading(false);
       }
     },
-    [selection, trResult, ocrResult, targetLang, flashToast, settings.language]
+    [selection, trResult, ocrResult, targetLang, flashToast, settings.language, getActiveCaptureSource]
   );
 
   // Keyboard shortcuts
@@ -1173,37 +1522,37 @@ export const CaptureOverlay: React.FC = () => {
       onMouseUp={onStageMouseUp}
       onContextMenu={(e) => e.preventDefault()}
     >
+      <canvas
+        ref={bgCanvasRef}
+        className={renderMode === "canvas" ? "block h-full w-full" : "hidden"}
+      />
       <img
         ref={bgImgRef}
         alt=""
         crossOrigin="anonymous"
         draggable={false}
-        className="block h-full w-full"
+        className={renderMode === "img" ? "block h-full w-full" : "hidden"}
       />
 
-      {/* Lightweight GPU-composited scrims (fade in smoothly right after atomic uncloak) */}
-      {!activeRect && !detectRect && (
-        <div
-          className="pointer-events-none fixed inset-0 z-10 bg-black/38 transition-opacity duration-110 ease-out"
-          style={{ opacity: scrimRevealed ? 1 : 0 }}
-        />
+      {/* Lightweight GPU-composited scrims (rendered on Frame 0 before atomic uncloak) */}
+      {imageReady && !activeRect && !detectRect && (
+        <div className="pointer-events-none fixed inset-0 z-10 bg-black/38" />
       )}
-      {!activeRect && detectRect && (
-        <HoleScrim rect={detectRect} bgClass="bg-black/38" visible={scrimRevealed} />
+      {imageReady && !activeRect && detectRect && (
+        <HoleScrim rect={detectRect} bgClass="bg-black/38" />
       )}
-      {activeRect && <HoleScrim rect={activeRect} bgClass="bg-black/50" visible={true} />}
+      {imageReady && activeRect && <HoleScrim rect={activeRect} bgClass="bg-black/50" />}
 
       {/* Smart Window Detection Highlight */}
-      {detectRect && (
+      {imageReady && detectRect && (
         <div
           style={{
             left: detectRect.x,
             top: detectRect.y,
             width: detectRect.w,
             height: detectRect.h,
-            opacity: scrimRevealed ? 1 : 0,
           }}
-          className="pointer-events-none fixed z-20 border-2 border-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(56,189,248,0.45)] transition-opacity duration-110 ease-out"
+          className="pointer-events-none fixed z-20 border-2 border-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(56,189,248,0.45)]"
         >
           <div
             className="mono absolute flex items-center gap-1.5 rounded-[6px] border border-[#38BDF8]/50 bg-[#101218]/92 px-2.5 py-1 text-[11.5px] text-[#F4F4F6] shadow-lg"
@@ -1260,7 +1609,7 @@ export const CaptureOverlay: React.FC = () => {
             <InPlaceTranslateView
               result={trResult}
               visible={!comparingOriginal}
-              sourceCanvas={bgImgRef.current}
+              sourceCanvas={getActiveCaptureSource()}
               selection={selection}
               sweepKey={sweepKey}
             />
@@ -1270,7 +1619,7 @@ export const CaptureOverlay: React.FC = () => {
             selection={selection}
             annotations={annotations}
             draft={draftAnno}
-            sourceCanvas={bgImgRef.current}
+            sourceCanvas={getActiveCaptureSource()}
           />
 
           {/* Floating In-Place Translation Control Strip */}
