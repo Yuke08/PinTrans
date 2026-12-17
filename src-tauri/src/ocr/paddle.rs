@@ -136,17 +136,22 @@ impl PaddleOcrProvider {
         let session = det_guard.as_mut().unwrap();
 
         let (orig_w, orig_h) = img.dimensions();
-        let max_side = 960.0f32;
-        let ratio = if (orig_w.max(orig_h) as f32) > max_side {
-            max_side / orig_w.max(orig_h) as f32
+        // Add border-replicated padding so tight selections near x=0 / y=0 never lose DBNet edge response
+        const DET_PAD: u32 = 16;
+        let padded = pad_image_replicate(img, DET_PAD, DET_PAD, DET_PAD, DET_PAD);
+        let (pad_w, pad_h) = padded.dimensions();
+
+        let max_side = 1280.0f32;
+        let ratio = if (pad_w.max(pad_h) as f32) > max_side {
+            max_side / pad_w.max(pad_h) as f32
         } else {
             1.0
         };
 
-        let target_w = (((orig_w as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
-        let target_h = (((orig_h as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
+        let target_w = (((pad_w as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
+        let target_h = (((pad_h as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
 
-        let resized = image::imageops::resize(img, target_w, target_h, FilterType::Triangle);
+        let resized = image::imageops::resize(&padded, target_w, target_h, FilterType::Triangle);
 
         // NCHW float32 normalized with ImageNet mean/std (RGB)
         let hw = (target_w * target_h) as usize;
@@ -181,10 +186,34 @@ impl PaddleOcrProvider {
         let map_h = shape[2] as usize;
         let map_w = shape[3] as usize;
 
-        let scale_x = orig_w as f32 / map_w as f32;
-        let scale_y = orig_h as f32 / map_h as f32;
+        let scale_x = pad_w as f32 / map_w as f32;
+        let scale_y = pad_h as f32 / map_h as f32;
 
-        let boxes = extract_dbnet_boxes(prob_map, map_w, map_h, scale_x, scale_y, orig_w, orig_h);
+        let padded_boxes =
+            extract_dbnet_boxes(prob_map, map_w, map_h, scale_x, scale_y, pad_w, pad_h);
+
+        let pad_f = DET_PAD as f32;
+        let boxes = padded_boxes
+            .into_iter()
+            .filter_map(|b| {
+                let x0 = (b.x - pad_f).clamp(0.0, orig_w as f32);
+                let y0 = (b.y - pad_f).clamp(0.0, orig_h as f32);
+                let x1 = (b.x + b.width - pad_f).clamp(0.0, orig_w as f32);
+                let y1 = (b.y + b.height - pad_f).clamp(0.0, orig_h as f32);
+                let fw = x1 - x0;
+                let fh = y1 - y0;
+                if fw >= 4.0 && fh >= 4.0 {
+                    Some(BBox {
+                        x: x0,
+                        y: y0,
+                        width: fw,
+                        height: fh,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
         Ok(boxes)
     }
 
@@ -228,10 +257,19 @@ impl PaddleOcrProvider {
                 continue;
             }
 
-            let crop = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+            // Expand slightly horizontally & vertically with border replication so first/last glyphs
+            // and top/bottom strokes are never clipped and CTC gets clean blank margins
+            let pad_x = ((ch as f32) * 0.20).round().clamp(3.0, 8.0) as u32;
+            let pad_y = ((ch as f32) * 0.08).round().clamp(1.0, 4.0) as u32;
+            let raw_crop = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+            let crop = pad_image_replicate(&raw_crop, pad_x, pad_x, pad_y, pad_y);
+            let (crop_w, crop_h) = crop.dimensions();
+
             let rec_h = 48u32;
-            let rec_w = ((cw as f32 * (rec_h as f32 / ch as f32)).ceil() as u32).clamp(32, 1280);
-            let resized = image::imageops::resize(&crop, rec_w, rec_h, FilterType::Triangle);
+            // Preserve true aspect ratio for long lines (previous 1280 cap squashed wide lines >2x!)
+            let rec_w = ((crop_w as f32 * (rec_h as f32 / crop_h as f32)).ceil() as u32)
+                .clamp(48, 4096);
+            let resized = image::imageops::resize(&crop, rec_w, rec_h, FilterType::CatmullRom);
 
             let hw = (rec_w * rec_h) as usize;
             let mut input = vec![0.0f32; 3 * hw];
@@ -316,6 +354,31 @@ impl OcrProvider for PaddleOcrProvider {
             raw_lines,
         })
     }
+}
+
+/// Pads an RGBA image by replicating border pixels so DBNet/CTC never clips text near edges.
+fn pad_image_replicate(
+    img: &RgbaImage,
+    left: u32,
+    right: u32,
+    top: u32,
+    bottom: u32,
+) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let nw = w + left + right;
+    let nh = h + top + bottom;
+    let mut out = RgbaImage::new(nw, nh);
+    for y in 0..nh {
+        let sy = y.saturating_sub(top).min(h - 1);
+        for x in 0..nw {
+            let sx = x.saturating_sub(left).min(w - 1);
+            out.put_pixel(x, y, *img.get_pixel(sx, sy));
+        }
+    }
+    out
 }
 
 /// Pure-Rust DBNet post-processing: binary threshold + BFS connected components + unclip expansion.
@@ -469,4 +532,48 @@ fn ctc_greedy_decode(logits: &[f32], steps: usize, classes: usize, dict: &[Strin
         0.0
     };
     (text, avg_conf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pad_image_replicate_preserves_border_colors() {
+        let mut img = RgbaImage::new(4, 3);
+        img.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        img.put_pixel(3, 2, image::Rgba([200, 210, 220, 255]));
+        let padded = pad_image_replicate(&img, 2, 3, 1, 2);
+        assert_eq!(padded.dimensions(), (9, 6));
+        assert_eq!(*padded.get_pixel(0, 0), image::Rgba([10, 20, 30, 255]));
+        assert_eq!(*padded.get_pixel(2, 1), image::Rgba([10, 20, 30, 255]));
+        assert_eq!(*padded.get_pixel(8, 5), image::Rgba([200, 210, 220, 255]));
+    }
+
+    #[test]
+    fn diag_ocr_sample_if_provided() {
+        let Ok(path) = std::env::var("PINTRANS_DIAG_IMG") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read diag image");
+        let provider = PaddleOcrProvider::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let res = provider.recognize(&bytes, "ch").expect("ocr");
+        println!("=== OCR DIAG ({path}) ===");
+        println!(
+            "image={}x{}, lang={}, elapsed={}ms",
+            res.image_width, res.image_height, res.detected_lang, res.elapsed_ms
+        );
+        for l in &res.raw_lines {
+            println!(
+                "  LINE [{}] bbox=({:.1},{:.1},{:.1}x{:.1}) conf={:.3} text={:?}",
+                l.id, l.bbox.x, l.bbox.y, l.bbox.width, l.bbox.height, l.confidence, l.text
+            );
+        }
+        for p in &res.paragraphs {
+            println!(
+                "  PARA [{}] bbox=({:.1},{:.1},{:.1}x{:.1}) avg_h={:.1} lines={:?} text={:?}",
+                p.id, p.bbox.x, p.bbox.y, p.bbox.width, p.bbox.height, p.avg_line_height, p.line_ids, p.text
+            );
+        }
+    }
 }

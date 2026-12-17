@@ -24,6 +24,12 @@ function resolveSystemTheme(theme: AppSettings["theme"]): "light" | "dark" {
   return "dark";
 }
 
+let persistQueue: Promise<void> = Promise.resolve();
+
+export function flushPendingSettingsPersist(): Promise<void> {
+  return persistQueue;
+}
+
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   loaded: false,
@@ -47,11 +53,24 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setSettings: async (next, persist = true) => {
+    const prev = get().settings;
     get().applyThemeToDom(next.theme);
     set({ settings: next });
     if (persist) {
-      const shortcutErrors = await persistSettings(next);
-      set({ shortcutErrors });
+      const task = persistSettings(next);
+      persistQueue = task.then(
+        () => undefined,
+        () => undefined
+      );
+      try {
+        const shortcutErrors = await task;
+        set({ shortcutErrors });
+      } catch (err) {
+        // Revert optimistic UI state if backend persistence/system integration (e.g. autostart) failed
+        get().applyThemeToDom(prev.theme);
+        set({ settings: prev });
+        throw err;
+      }
     }
   },
 

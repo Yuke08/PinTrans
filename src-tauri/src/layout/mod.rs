@@ -47,26 +47,24 @@ pub struct OcrResult {
     pub raw_lines: Vec<OcrLine>,
 }
 
-/// Detects primary language of OCR text for auto-translation routing:
+/// Detects primary language of a single text snippet:
 /// "zh" (Chinese), "ja" (Japanese), "ko" (Korean), or "en" (default non-CJK).
-pub fn detect_primary_language(lines: &[OcrLine]) -> String {
+pub fn detect_text_language(text: &str) -> String {
     let mut han = 0usize;
     let mut kana = 0usize;
     let mut hangul = 0usize;
     let mut latin = 0usize;
 
-    for line in lines {
-        for ch in line.text.chars() {
-            let cp = ch as u32;
-            if (0x3040..=0x30FF).contains(&cp) {
-                kana += 1;
-            } else if (0xAC00..=0xD7AF).contains(&cp) || (0x1100..=0x11FF).contains(&cp) {
-                hangul += 1;
-            } else if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
-                han += 1;
-            } else if ch.is_ascii_alphabetic() {
-                latin += 1;
-            }
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0x3040..=0x30FF).contains(&cp) {
+            kana += 1;
+        } else if (0xAC00..=0xD7AF).contains(&cp) || (0x1100..=0x11FF).contains(&cp) {
+            hangul += 1;
+        } else if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+            han += 1;
+        } else if ch.is_ascii_alphabetic() {
+            latin += 1;
         }
     }
 
@@ -75,15 +73,74 @@ pub fn detect_primary_language(lines: &[OcrLine]) -> String {
         "ja".to_string()
     } else if hangul >= 2 || (hangul > 0 && hangul * 10 >= total) {
         "ko".to_string()
-    } else if han * 100 / total >= 15 {
+    } else if han > 0 && han * 100 / total >= 15 {
         "zh".to_string()
     } else {
         "en".to_string()
     }
 }
 
+/// Detects primary language of OCR text for auto-translation routing:
+/// "zh" (Chinese), "ja" (Japanese), "ko" (Korean), or "en" (default non-CJK).
+pub fn detect_primary_language(lines: &[OcrLine]) -> String {
+    let combined = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    detect_text_language(&combined)
+}
+
+/// Conservative detector for source-code / CLI / structured expression lines so they are never
+/// merged into natural-language prose paragraphs or mangled by paragraph reflow.
+pub fn is_likely_code_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let code_prefixes = [
+        "const ", "let ", "var ", "function ", "async ", "return ", "import ", "export ",
+        "class ", "struct ", "enum ", "impl ", "fn ", "pub ", "def ", "from ", "SELECT ",
+        "INSERT ", "UPDATE ", "DELETE ", "#include", "package ", "interface ", "type ",
+    ];
+    if code_prefixes.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    let code_tokens = ["=>", "===", "!==", "&&", "||", "::", "->", "();", ");", "/*"];
+    if code_tokens.iter().any(|tok| t.contains(tok)) {
+        return true;
+    }
+    // Assignment with semicolon or braces/brackets typical of code
+    if (t.contains(" = ") && (t.ends_with(';') || t.contains("//") || t.contains('(')))
+        || (t.contains('{') && t.contains('}'))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a line has strong enough alphabetic/CJK content to make a meaningful language comparison.
+fn has_strong_script_signal(text: &str) -> bool {
+    text.chars()
+        .filter(|c| {
+            let cp = *c as u32;
+            c.is_ascii_alphabetic()
+                || (0x4E00..=0x9FFF).contains(&cp)
+                || (0x3040..=0x30FF).contains(&cp)
+                || (0xAC00..=0xD7AF).contains(&cp)
+        })
+        .count()
+        >= 4
+}
+
+fn color_distance(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (a[0] as i32 - b[0] as i32).abs()
+        + (a[1] as i32 - b[1] as i32).abs()
+        + (a[2] as i32 - b[2] as i32).abs()
+}
+
 /// Clusters sorted OCR lines into logical paragraphs using vertical spacing,
-/// line height consistency, and horizontal overlap/alignment.
+/// line height consistency, language/code boundaries, background consistency, and horizontal alignment.
 pub fn cluster_lines_into_paragraphs(
     lines: &[OcrLine],
     img: Option<&RgbaImage>,
@@ -92,64 +149,130 @@ pub fn cluster_lines_into_paragraphs(
         return Vec::new();
     }
 
-    let mut groups: Vec<Vec<&OcrLine>> = Vec::new();
+    let line_bgs: Vec<[u8; 3]> = lines
+        .iter()
+        .map(|l| {
+            img.map(|im| sample_border_background(im, &l.bbox).0)
+                .unwrap_or([255, 255, 255])
+        })
+        .collect();
+    let line_langs: Vec<String> = lines.iter().map(|l| detect_text_language(&l.text)).collect();
+    let line_is_code: Vec<bool> = lines.iter().map(|l| is_likely_code_line(&l.text)).collect();
 
-    for line in lines {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+
+    for (line_idx, line) in lines.iter().enumerate() {
         let mut best_group: Option<usize> = None;
         let mut best_score = f32::MAX;
 
-        for (idx, group) in groups.iter().enumerate() {
-            let last = group.last().unwrap();
-            let avg_h =
-                group.iter().map(|l| l.bbox.height).sum::<f32>() / group.len() as f32;
+        if !line_is_code[line_idx] {
+            for (idx, group) in groups.iter().enumerate() {
+                let last_idx = *group.last().unwrap();
+                let last = &lines[last_idx];
 
-            // Vertical gap between previous line bottom and current line top
-            let v_gap = line.bbox.y - (last.bbox.y + last.bbox.height);
-            if v_gap < -avg_h * 0.45 || v_gap > avg_h * 0.85 {
-                continue;
-            }
+                // Never merge into a code block
+                if line_is_code[last_idx] {
+                    continue;
+                }
 
-            // Comparable font/line height
-            let h_ratio = (line.bbox.height.max(avg_h)) / (line.bbox.height.min(avg_h).max(1.0));
-            if h_ratio > 1.65 {
-                continue;
-            }
+                // Never merge different primary languages (e.g. Chinese paragraph followed by English paragraph)
+                if has_strong_script_signal(&last.text)
+                    && has_strong_script_signal(&line.text)
+                    && line_langs[last_idx] != line_langs[line_idx]
+                {
+                    continue;
+                }
 
-            // Horizontal overlap or left-edge alignment
-            let g_left = group.iter().map(|l| l.bbox.x).fold(f32::INFINITY, f32::min);
-            let g_right = group
-                .iter()
-                .map(|l| l.bbox.x + l.bbox.width)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let l_left = line.bbox.x;
-            let l_right = line.bbox.x + line.bbox.width;
+                // Never merge lines sitting on markedly different background colors (cards, badges, code blocks)
+                if color_distance(line_bgs[last_idx], line_bgs[line_idx]) > 72 {
+                    continue;
+                }
 
-            let overlap = (g_right.min(l_right) - g_left.max(l_left)).max(0.0);
-            let min_w = (g_right - g_left).min(line.bbox.width).max(1.0);
-            let left_aligned = (l_left - g_left).abs() <= avg_h * 2.4;
+                let avg_h = group.iter().map(|&i| lines[i].bbox.height).sum::<f32>()
+                    / group.len() as f32;
 
-            if overlap / min_w < 0.25 && !left_aligned {
-                continue;
-            }
+                // Vertical gap between previous line bottom and current line top
+                let v_gap = line.bbox.y - (last.bbox.y + last.bbox.height);
+                if v_gap < -avg_h * 0.30 || v_gap > avg_h * 0.68 {
+                    continue;
+                }
 
-            let score = v_gap.abs() + (l_left - g_left).abs() * 0.25;
-            if score < best_score {
-                best_score = score;
-                best_group = Some(idx);
+                // Comparable font/line height (stricter so headings & captions don't merge into body)
+                let h_ratio =
+                    (line.bbox.height.max(avg_h)) / (line.bbox.height.min(avg_h).max(1.0));
+                if h_ratio > 1.32 {
+                    continue;
+                }
+
+                // Horizontal overlap or left-edge alignment
+                let g_left = group
+                    .iter()
+                    .map(|&i| lines[i].bbox.x)
+                    .fold(f32::INFINITY, f32::min);
+                let g_right = group
+                    .iter()
+                    .map(|&i| lines[i].bbox.x + lines[i].bbox.width)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let g_max_w = group
+                    .iter()
+                    .map(|&i| lines[i].bbox.width)
+                    .fold(0.0f32, f32::max);
+                let l_left = line.bbox.x;
+                let l_right = line.bbox.x + line.bbox.width;
+
+                let overlap = (g_right.min(l_right) - g_left.max(l_left)).max(0.0);
+                let min_w = (g_right - g_left).min(line.bbox.width).max(1.0);
+                let left_aligned = (l_left - g_left).abs() <= avg_h * 2.2;
+
+                if overlap / min_w < 0.25 && !left_aligned {
+                    continue;
+                }
+
+                // Keep short standalone title / section labels separate from a much wider body line below
+                if group.len() == 1 && last.bbox.width < line.bbox.width * 0.58 {
+                    let lt = last.text.trim();
+                    let looks_like_label = lt.ends_with(':')
+                        || lt.ends_with('：')
+                        || lt.ends_with(')')
+                        || lt.ends_with('）')
+                        || !lt.ends_with(',');
+                    if looks_like_label {
+                        continue;
+                    }
+                }
+
+                // Respect explicit paragraph end when previous line ended a sentence well before right margin
+                let last_trim = last.text.trim_end();
+                let ends_sentence = last_trim.ends_with('。')
+                    || last_trim.ends_with('！')
+                    || last_trim.ends_with('？')
+                    || last_trim.ends_with('.')
+                    || last_trim.ends_with('!')
+                    || last_trim.ends_with('?');
+                if ends_sentence && last.bbox.width < g_max_w.max(line.bbox.width) * 0.78 {
+                    continue;
+                }
+
+                let score = v_gap.abs() + (l_left - g_left).abs() * 0.25;
+                if score < best_score {
+                    best_score = score;
+                    best_group = Some(idx);
+                }
             }
         }
 
         if let Some(g_idx) = best_group {
-            groups[g_idx].push(line);
+            groups[g_idx].push(line_idx);
         } else {
-            groups.push(vec![line]);
+            groups.push(vec![line_idx]);
         }
     }
 
-    groups
+    let mut paragraphs: Vec<OcrParagraph> = groups
         .into_iter()
         .enumerate()
-        .map(|(i, grp)| {
+        .map(|(i, grp_indices)| {
+            let grp: Vec<&OcrLine> = grp_indices.iter().map(|&idx| &lines[idx]).collect();
             let min_x = grp.iter().map(|l| l.bbox.x).fold(f32::INFINITY, f32::min);
             let min_y = grp.iter().map(|l| l.bbox.y).fold(f32::INFINITY, f32::min);
             let max_x = grp
@@ -189,7 +312,50 @@ pub fn cluster_lines_into_paragraphs(
                 is_complex_bg,
             }
         })
-        .collect()
+        .collect();
+
+    resolve_paragraph_overlaps(&mut paragraphs);
+    paragraphs
+}
+
+/// Ensures vertically adjacent paragraphs whose horizontal spans overlap never paint over each other.
+fn resolve_paragraph_overlaps(paragraphs: &mut [OcrParagraph]) {
+    if paragraphs.len() < 2 {
+        return;
+    }
+    paragraphs.sort_by(|a, b| {
+        a.bbox
+            .y
+            .total_cmp(&b.bbox.y)
+            .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+    });
+
+    for i in 0..paragraphs.len() {
+        for j in (i + 1)..paragraphs.len() {
+            let a_left = paragraphs[i].bbox.x;
+            let a_right = a_left + paragraphs[i].bbox.width;
+            let b_left = paragraphs[j].bbox.x;
+            let b_right = b_left + paragraphs[j].bbox.width;
+
+            let overlap_x = (a_right.min(b_right) - a_left.max(b_left)).max(0.0);
+            let min_w = paragraphs[i].bbox.width.min(paragraphs[j].bbox.width).max(1.0);
+            if overlap_x / min_w < 0.15 {
+                continue;
+            }
+
+            let a_bottom = paragraphs[i].bbox.y + paragraphs[i].bbox.height;
+            let b_top = paragraphs[j].bbox.y;
+            if a_bottom > b_top {
+                let mid = (a_bottom + b_top) * 0.5;
+                let new_a_h = (mid - paragraphs[i].bbox.y - 0.5).max(8.0);
+                let new_b_y = (mid + 0.5).max(paragraphs[i].bbox.y + new_a_h);
+                let b_bottom = paragraphs[j].bbox.y + paragraphs[j].bbox.height;
+                paragraphs[i].bbox.height = new_a_h;
+                paragraphs[j].bbox.y = new_b_y;
+                paragraphs[j].bbox.height = (b_bottom - new_b_y).max(8.0);
+            }
+        }
+    }
 }
 
 fn join_paragraph_lines(lines: &[&OcrLine]) -> String {

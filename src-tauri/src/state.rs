@@ -47,6 +47,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub llm_system_prompt: String,
     pub classic_provider: String,  // "deepl" | "tencent" | "baidu" | "youdao"
+    #[serde(default)]
+    pub last_save_dir: Option<String>,
+    #[serde(default)]
+    pub settings_window_pos: Option<(i32, i32)>,
 }
 
 impl Default for AppSettings {
@@ -66,6 +70,8 @@ impl Default for AppSettings {
             llm_model: "deepseek-chat".to_string(),
             llm_system_prompt: String::new(),
             classic_provider: "deepl".to_string(),
+            last_save_dir: None,
+            settings_window_pos: None,
         }
     }
 }
@@ -222,10 +228,13 @@ pub struct AppState {
     pub tray_update_item: RwLock<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     pub ocr: Arc<OcrService>,
     pub resource_dir: PathBuf,
+    pub settings_last_pos: RwLock<Option<(i32, i32)>>,
 }
 
 impl AppState {
     pub fn new(resource_dir: PathBuf) -> Self {
+        let loaded = AppSettings::load();
+        let initial_pos = loaded.settings_window_pos;
         Self {
             capture: RwLock::new(None),
             capture_bounds: RwLock::new(None),
@@ -233,13 +242,14 @@ impl AppState {
             pins: RwLock::new(HashMap::new()),
             standby_pin_label: RwLock::new(None),
             standby_pin_ready: AtomicBool::new(false),
-            settings: RwLock::new(AppSettings::load()),
+            settings: RwLock::new(loaded),
             shortcut_errors: RwLock::new(HashMap::new()),
             latest_update: RwLock::new(None),
             update_downloading: AtomicBool::new(false),
             tray_update_item: RwLock::new(None),
             ocr: Arc::new(OcrService::new(resource_dir.clone())),
             resource_dir,
+            settings_last_pos: RwLock::new(initial_pos),
         }
     }
 }

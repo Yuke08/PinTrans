@@ -21,7 +21,6 @@ use tauri::{
     ipc::{InvokeBody, Request as IpcRequest, Response},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
-use tauri_plugin_autostart::ManagerExt;
 use translate::InPlaceTranslateResult;
 
 #[derive(Debug, Clone, Serialize)]
@@ -306,11 +305,53 @@ async fn copy_text_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn save_image_file(path: String, png_base64: String) -> Result<(), String> {
+async fn pick_save_image_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    default_filename: String,
+    anchor_x: Option<i32>,
+    anchor_y: Option<i32>,
+) -> Result<Option<String>, String> {
+    let last_dir = state.settings.read().last_save_dir.clone();
+    let default_dir = system::resolve_default_save_dir(&app, last_dir.as_deref());
+    let anchor = match (anchor_x, anchor_y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
+    let picked = system::pick_save_png_path(&app, default_dir, default_filename, anchor).await?;
+    if let Some(ref chosen) = picked {
+        if let Some(parent) = std::path::Path::new(chosen).parent() {
+            let parent_str = parent.to_string_lossy().to_string();
+            let mut settings = state.settings.write();
+            if settings.last_save_dir.as_deref() != Some(parent_str.as_str()) {
+                settings.last_save_dir = Some(parent_str);
+                let _ = settings.save();
+            }
+        }
+    }
+    Ok(picked)
+}
+
+#[tauri::command]
+async fn save_image_file(
+    state: State<'_, AppState>,
+    path: String,
+    png_base64: String,
+) -> Result<(), String> {
     let png_bytes = decode_b64_bytes(&png_base64)?;
+    let path_for_dir = path.clone();
     tokio::task::spawn_blocking(move || system::save_png_to_file(&path, &png_bytes))
         .await
-        .map_err(|e| format!("Save task panicked: {e}"))?
+        .map_err(|e| format!("Save task panicked: {e}"))??;
+    if let Some(parent) = std::path::Path::new(&path_for_dir).parent() {
+        let parent_str = parent.to_string_lossy().to_string();
+        let mut settings = state.settings.write();
+        if settings.last_save_dir.as_deref() != Some(parent_str.as_str()) {
+            settings.last_save_dir = Some(parent_str);
+            let _ = settings.save();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -464,29 +505,34 @@ fn get_shortcut_errors(state: State<AppState>) -> HashMap<String, String> {
 async fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<HashMap<String, String>, String> {
-    let (shortcuts_changed, autostart_changed) = {
+    let (shortcuts_changed, autostart_changed, prev_save_dir, prev_win_pos) = {
         let prev = state.settings.read();
         (
             prev.shortcuts != settings.shortcuts,
             prev.autostart != settings.autostart,
+            prev.last_save_dir.clone(),
+            prev.settings_window_pos,
         )
     };
+
+    if settings.last_save_dir.is_none() {
+        settings.last_save_dir = prev_save_dir;
+    }
+    if settings.settings_window_pos.is_none() {
+        settings.settings_window_pos = prev_win_pos;
+    }
+
+    // Apply Windows HKCU Run autostart BEFORE persisting so failures surface immediately to the user
+    if autostart_changed || (settings.autostart && !system::autostart::is_autostart_enabled()) {
+        system::autostart::set_autostart(settings.autostart)?;
+    }
 
     settings.save()?;
 
     if shortcuts_changed {
         system::register_shortcuts(&app, &settings.shortcuts);
-    }
-
-    if autostart_changed {
-        let autostart_mgr = app.autolaunch();
-        if settings.autostart {
-            let _ = autostart_mgr.enable();
-        } else {
-            let _ = autostart_mgr.disable();
-        }
     }
 
     *state.settings.write() = settings.clone();
@@ -603,6 +649,17 @@ pub fn run() {
                 .resource_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
             let app_state = AppState::new(resource_dir);
+            // Sync initial autostart setting with Windows HKCU Run registry so config & OS never drift
+            {
+                let mut st = app_state.settings.write();
+                if st.autostart && !system::autostart::is_autostart_enabled() {
+                    if let Err(err) = system::autostart::set_autostart(true) {
+                        eprintln!("[PinTrans] Failed to sync autostart on launch: {err}");
+                        st.autostart = false;
+                        let _ = st.save();
+                    }
+                }
+            }
             let initial_shortcuts = app_state.settings.read().shortcuts.clone();
             let auto_check_update = app_state.settings.read().auto_check_update;
             app.manage(app_state);
@@ -626,12 +683,32 @@ pub fn run() {
             }
 
             if let Some(settings_win) = app.get_webview_window("settings") {
+                window_mgr::restore_settings_window_position(handle, &settings_win);
+
+                let start_minimized = std::env::args().any(|a| a == "--minimized");
+                if start_minimized {
+                    let _ = settings_win.hide();
+                }
+
                 let win_clone = settings_win.clone();
-                settings_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_ev = handle.clone();
+                settings_win.on_window_event(move |event| match event {
+                    WindowEvent::Moved(pos) => {
+                        // Ignore Windows minimized sentinel positions (e.g. -32000, -32000)
+                        if pos.x > -20000 && pos.y > -20000 {
+                            let st = app_ev.state::<AppState>();
+                            *st.settings_last_pos.write() = Some((pos.x, pos.y));
+                        }
+                    }
+                    WindowEvent::Focused(false) => {
+                        window_mgr::persist_settings_window_position(&app_ev);
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        window_mgr::persist_settings_window_position(&app_ev);
                         let _ = win_clone.hide();
                     }
+                    _ => {}
                 });
             }
 
@@ -657,6 +734,7 @@ pub fn run() {
             copy_image_clipboard,
             copy_image_clipboard_raw,
             copy_text_clipboard,
+            pick_save_image_path,
             save_image_file,
             run_ocr,
             run_pin_ocr,
@@ -881,5 +959,202 @@ mod tests {
         let got2 = cb.get_image().expect("read clipboard image after worker threads");
         assert_eq!(got2.width, 16);
         assert_eq!(got2.height, 12);
+    }
+
+    #[test]
+    fn test_windows_hkcu_autostart_registry_roundtrip() {
+        let test_name = format!("PinTrans_UnitTest_{}", uuid::Uuid::new_v4());
+        let cmd = r#""C:\Program Files\PinTrans\pintrans.exe" --minimized"#;
+
+        system::autostart::write_hkcu_run_value(&test_name, cmd)
+            .expect("writing HKCU Run value must succeed");
+        assert_eq!(
+            system::autostart::read_hkcu_run_value(&test_name).as_deref(),
+            Some(cmd),
+            "HKCU Run value must match written command"
+        );
+        system::autostart::delete_hkcu_run_value(&test_name)
+            .expect("deleting HKCU Run value must succeed");
+        assert!(
+            system::autostart::read_hkcu_run_value(&test_name).is_none(),
+            "HKCU Run value must be removed after delete"
+        );
+    }
+
+    #[test]
+    fn test_paragraph_clustering_code_language_and_overlap_safety() {
+        use layout::{cluster_lines_into_paragraphs, BBox, OcrLine};
+
+        let mk_line = |id: &str, text: &str, x: f32, y: f32, w: f32, h: f32| OcrLine {
+            id: id.to_string(),
+            text: text.to_string(),
+            confidence: 0.99,
+            quad: [(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+            bbox: BBox {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+        };
+
+        let lines = vec![
+            mk_line("l0", "人工智能正在改变我们的日常工作方式，从截图识别到翻译。", 10.0, 10.0, 560.0, 20.0),
+            mk_line("l1", "本地离线引擎在保护隐私的同时提供高精度文字提取能力。", 10.0, 34.0, 540.0, 20.0),
+            // Overlapping/close English section label should NOT merge into Chinese or wide body
+            mk_line("l2", "English paragraph (OCR / EN→ZH)", 10.0, 62.0, 240.0, 20.0),
+            mk_line("l3", "Artificial intelligence is transforming everyday software workflows.", 10.0, 88.0, 640.0, 20.0),
+            // Code line should NEVER merge into prose
+            mk_line("l4", "const total = items.reduce((a, b) => a + b, 0);", 10.0, 114.0, 520.0, 20.0),
+        ];
+
+        let paras = cluster_lines_into_paragraphs(&lines, None);
+        assert_eq!(paras.len(), 4, "Expected 4 distinct blocks (ZH para, EN label, EN body, code): {paras:#?}");
+        assert!(paras[0].text.contains("人工智能") && paras[0].text.contains("本地离线引擎"));
+        assert_eq!(paras[1].text, "English paragraph (OCR / EN→ZH)");
+        assert!(paras[2].text.contains("Artificial intelligence"));
+        assert!(paras[3].text.starts_with("const total"));
+
+        // Verify overlapping boxes are cleanly separated with no vertical overlap
+        let overlapping = vec![
+            mk_line("o0", "First block text here", 10.0, 10.0, 300.0, 28.0),
+            mk_line("o1", "const x = 42;", 10.0, 28.0, 300.0, 28.0),
+        ];
+        let sep = cluster_lines_into_paragraphs(&overlapping, None);
+        assert_eq!(sep.len(), 2);
+        assert!(
+            sep[0].bbox.y + sep[0].bbox.height <= sep[1].bbox.y + 0.01,
+            "Adjacent blocks must not overlap vertically: {:?} vs {:?}",
+            sep[0].bbox,
+            sep[1].bbox
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_api_key_returns_explicit_error() {
+        // Test LLM without key (non-local URL)
+        let mut llm_settings = AppSettings::default();
+        llm_settings.translate_provider = "llm".to_string();
+        llm_settings.llm_base_url = "https://api.deepseek.com/v1".to_string();
+        let sample = vec!["Hello world".to_string()];
+        if system::dpapi::get_secret("llm_api_key").is_none() {
+            let err = translate::translate_texts(&sample, "en", "zh-CN", &llm_settings)
+                .await
+                .expect_err("LLM without API key must fail explicitly");
+            assert!(err.contains("API Key"), "Unexpected error message: {err}");
+        }
+
+        // Test Classic DeepL without key
+        let mut classic_settings = AppSettings::default();
+        classic_settings.translate_provider = "classic".to_string();
+        classic_settings.classic_provider = "deepl".to_string();
+        if system::dpapi::get_secret("deepl_api_key").is_none() {
+            let err = translate::translate_texts(&sample, "en", "zh-CN", &classic_settings)
+                .await
+                .expect_err("DeepL without API key must fail explicitly");
+            assert!(err.contains("DeepL"), "Unexpected error message: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mixed_language_per_paragraph_auto_translation() {
+        use layout::{BBox, OcrParagraph, OcrResult};
+
+        let ocr = OcrResult {
+            image_width: 900,
+            image_height: 200,
+            detected_lang: "zh".to_string(),
+            engine_used: "PaddleOCR (ch_PP-OCRv4)".to_string(),
+            fallback_notice: None,
+            elapsed_ms: 50,
+            raw_lines: vec![],
+            paragraphs: vec![
+                OcrParagraph {
+                    id: "p-0".to_string(),
+                    text: "人工智能正在改变软件开发方式。".to_string(),
+                    line_ids: vec!["l0".to_string()],
+                    bbox: BBox { x: 10.0, y: 10.0, width: 400.0, height: 24.0 },
+                    avg_line_height: 24.0,
+                    bg_color: [255, 255, 255],
+                    fg_color: [18, 22, 28],
+                    is_complex_bg: false,
+                },
+                OcrParagraph {
+                    id: "p-1".to_string(),
+                    text: "Artificial intelligence is transforming software workflows.".to_string(),
+                    line_ids: vec!["l1".to_string()],
+                    bbox: BBox { x: 10.0, y: 50.0, width: 500.0, height: 24.0 },
+                    avg_line_height: 24.0,
+                    bg_color: [255, 255, 255],
+                    fg_color: [18, 22, 28],
+                    is_complex_bg: false,
+                },
+                OcrParagraph {
+                    id: "p-2".to_string(),
+                    text: "const total = items.reduce((a, b) => a + b, 0);".to_string(),
+                    line_ids: vec!["l2".to_string()],
+                    bbox: BBox { x: 10.0, y: 90.0, width: 480.0, height: 24.0 },
+                    avg_line_height: 24.0,
+                    bg_color: [255, 255, 255],
+                    fg_color: [18, 22, 28],
+                    is_complex_bg: false,
+                },
+            ],
+        };
+
+        let res = translate::translate_ocr_result(ocr, "auto", &AppSettings::default())
+            .await
+            .expect("Mixed-language auto translation should succeed");
+        assert_eq!(res.source_lang, "mixed");
+        assert_eq!(res.blocks.len(), 3);
+        // Chinese paragraph translated into English (ASCII letters)
+        assert!(
+            res.blocks[0].translated.chars().any(|c| c.is_ascii_alphabetic()),
+            "Chinese paragraph should translate to English: {:?}",
+            res.blocks[0].translated
+        );
+        // English paragraph translated into Chinese (Han chars)
+        assert!(
+            res.blocks[1]
+                .translated
+                .chars()
+                .any(|c| (0x4E00..=0x9FFF).contains(&(c as u32))),
+            "English paragraph should translate to Chinese: {:?}",
+            res.blocks[1].translated
+        );
+        // Code line preserved verbatim
+        assert_eq!(
+            res.blocks[2].translated,
+            "const total = items.reduce((a, b) => a + b, 0);"
+        );
+        println!(
+            "[TEST OK] Mixed auto-translate in {}ms -> ZH->EN: {:?} | EN->ZH: {:?}",
+            res.elapsed_ms, res.blocks[0].translated, res.blocks[1].translated
+        );
+    }
+
+    #[test]
+    fn test_wechat_ocr_selection_reports_explicit_fallback_notice() {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(64, 32, Rgba([255, 255, 255, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let ocr = ocr::OcrService::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let res = ocr
+            .recognize(&png_bytes, "wechat", "ch")
+            .expect("OCR with wechat preference should degrade cleanly to PaddleOCR");
+        let notice = res
+            .fallback_notice
+            .expect("WeChatOCR fallback must provide an explicit notice");
+        assert!(
+            notice.contains("降级") && notice.contains("PaddleOCR"),
+            "Fallback notice must clearly state degradation to PaddleOCR: {notice}"
+        );
+        assert!(res.engine_used.contains("PaddleOCR"));
     }
 }

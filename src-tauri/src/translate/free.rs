@@ -1,3 +1,4 @@
+use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -11,6 +12,23 @@ struct BingSession {
 }
 
 static BING_CACHE: OnceLock<Mutex<Option<BingSession>>> = OnceLock::new();
+static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = SHARED_HTTP.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = SHARED_HTTP.set(built);
+    SHARED_HTTP
+        .get()
+        .ok_or_else(|| "Failed to initialize HTTP client".to_string())
+}
 
 fn map_bing_lang(target: &str) -> &str {
     match target {
@@ -47,19 +65,15 @@ pub async fn translate_batch_free(
         return Ok((Vec::new(), "Bing 免费通道".to_string()));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
 
-    if let Ok(res) = translate_bing_cn(&client, texts, target_lang).await {
+    if let Ok(res) = translate_bing_cn(client, texts, target_lang).await {
         return Ok((res, "Bing 免费通道".to_string()));
     }
 
-    match translate_mymemory(&client, texts, source_lang, target_lang).await {
+    match translate_mymemory(client, texts, source_lang, target_lang).await {
         Ok(res) => Ok((res, "MyMemory 免费通道 (备用)".to_string())),
-        Err(mm_err) => match translate_google_lite(&client, texts, target_lang).await {
+        Err(mm_err) => match translate_google_lite(client, texts, target_lang).await {
             Ok(res) => Ok((res, "Google 轻量通道 (备用)".to_string())),
             Err(g_err) => Err(format!(
                 "免费通道主备均请求失败 (MyMemory: {mm_err} | Google: {g_err})"
@@ -136,8 +150,8 @@ async fn translate_bing_cn(
         "https://cn.bing.com/ttranslatev3?isVertical=1&IG={ig}&IID=translator.5028.1"
     );
 
-    // Join paragraphs with a rare unambiguous marker so 1 HTTP request translates all paragraphs
-    const SEP: &str = "\n§¶§\n";
+    // Join paragraphs with a rare numeric delimiter that Bing preserves reliably so 1 HTTP request translates all paragraphs
+    const SEP: &str = "\n[||9876||]\n";
     let joined = texts.join(SEP);
 
     let resp: Value = client
@@ -167,43 +181,80 @@ async fn translate_bing_cn(
         return Ok(vec![translated_all.trim().to_string()]);
     }
 
-    let parts: Vec<String> = translated_all
-        .split("§¶§")
-        .map(|s| s.trim().to_string())
-        .collect();
+    let parts: Vec<String> = split_bing_parts(translated_all);
 
     if parts.len() == texts.len() {
         Ok(parts)
     } else {
-        // Fallback: translate individually if separator was altered
-        let mut out = Vec::with_capacity(texts.len());
-        for t in texts {
-            let r: Value = client
-                .post(&url)
-                .header("Referer", "https://cn.bing.com/translator")
-                .form(&[
-                    ("fromLang", "auto-detect"),
-                    ("text", t.as_str()),
-                    ("to", to),
-                    ("token", token.as_str()),
-                    ("key", key.as_str()),
-                ])
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            out.push(
-                r[0]["translations"][0]["text"]
-                    .as_str()
-                    .unwrap_or(t)
-                    .trim()
-                    .to_string(),
-            );
-        }
-        Ok(out)
+        // Fallback: translate concurrently (max 4 in-flight) instead of serially so 8-10 blocks stay fast
+        let indexed: Vec<(usize, String)> = texts.iter().cloned().enumerate().collect();
+        let mut results: Vec<(usize, String)> = stream::iter(indexed)
+            .map(|(idx, t)| {
+                let url_ref = url.as_str();
+                let token_ref = token.as_str();
+                let key_ref = key.as_str();
+                async move {
+                    let r: Value = client
+                        .post(url_ref)
+                        .header("Referer", "https://cn.bing.com/translator")
+                        .form(&[
+                            ("fromLang", "auto-detect"),
+                            ("text", t.as_str()),
+                            ("to", to),
+                            ("token", token_ref),
+                            ("key", key_ref),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .error_for_status()
+                        .map_err(|e| e.to_string())?
+                        .json()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let tr = r[0]["translations"][0]["text"]
+                        .as_str()
+                        .unwrap_or(&t)
+                        .trim()
+                        .to_string();
+                    Ok::<(usize, String), String>((idx, tr))
+                }
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        results.sort_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, tr)| tr).collect())
     }
+}
+
+/// Splits Bing's batch output tolerating occasional whitespace inserted around the delimiter.
+fn split_bing_parts(raw: &str) -> Vec<String> {
+    if raw.contains("[||9876||]") {
+        return raw
+            .split("[||9876||]")
+            .map(|s| s.trim().to_string())
+            .collect();
+    }
+    // Tolerate spaces injected inside the marker like "[ || 9876 || ]"
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for line in raw.lines() {
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == "[||9876||]" || compact == "【||9876||】" {
+            parts.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line);
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts
 }
 
 async fn translate_mymemory(

@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppBrandMark, Icon, type IconName } from "@/components/Icons";
 import { BrandMark, type BrandKey } from "@/components/BrandMarks";
 import { ReleaseNotesView } from "@/components/ReleaseNotesView";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { flushPendingSettingsPersist, useSettingsStore } from "@/stores/settingsStore";
 import { translate } from "@/i18n";
 import {
   checkForUpdate,
@@ -119,14 +119,21 @@ export const SettingsPage: React.FC = () => {
   const [configuredSecrets, setConfiguredSecrets] = useState<Set<string>>(new Set());
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [testingConn, setTestingConn] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [toast, setToast] = useState<{ msg: string; tone: "neutral" | "success" | "error" } | null>(
+    null
+  );
   const toastTimer = useRef<number | null>(null);
 
-  const flashToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
-  }, []);
+  const flashToast = useCallback(
+    (msg: string, tone: "neutral" | "success" | "error" = "neutral", durationMs?: number) => {
+      setToast({ msg, tone });
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      const ms = durationMs ?? (tone === "error" ? 4200 : 2800);
+      toastTimer.current = window.setTimeout(() => setToast(null), ms);
+    },
+    []
+  );
 
   const refreshSecrets = useCallback(async () => {
     const keys = await listSecrets();
@@ -155,11 +162,18 @@ export const SettingsPage: React.FC = () => {
 
   const handleTestTranslate = async () => {
     setTestingConn(true);
+    setTestResult(null);
     try {
+      await flushPendingSettingsPersist();
       const res = await testTranslateConnection();
-      flashToast(`✓ ${res.providerUsed} (${res.elapsedMs}ms): ${res.translated}`);
+      const msg = `✓ ${res.providerUsed} (${res.elapsedMs}ms): ${res.translated}`;
+      setTestResult({ ok: true, text: msg });
+      flashToast(msg, "success", 3600);
     } catch (err) {
-      flashToast(String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      const msg = raw.trim() || (settings.language === "zh-CN" ? "测试失败：请检查 API Key 与配置" : "Test failed: please check your API key and settings");
+      setTestResult({ ok: false, text: msg });
+      flashToast(msg, "error", 4500);
     } finally {
       setTestingConn(false);
     }
@@ -588,7 +602,31 @@ export const SettingsPage: React.FC = () => {
                 <SettingRow icon="zap" title={t("autoStartTitle")} desc={t("autoStartDesc")}>
                   <FluentToggle
                     checked={settings.autostart}
-                    onChange={(v) => void patchSettings({ autostart: v })}
+                    onChange={(v) => {
+                      void patchSettings({ autostart: v })
+                        .then(() =>
+                          flashToast(
+                            v
+                              ? settings.language === "zh-CN"
+                                ? "已开启开机自动启动（已写入当前用户启动项）"
+                                : "Startup launch enabled (HKCU Run)"
+                              : settings.language === "zh-CN"
+                              ? "已关闭开机自动启动"
+                              : "Startup launch disabled",
+                            "success"
+                          )
+                        )
+                        .catch((err) => {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          flashToast(
+                            settings.language === "zh-CN"
+                              ? `开机自启设置失败：${msg}`
+                              : `Autostart failed: ${msg}`,
+                            "error",
+                            4500
+                          );
+                        });
+                    }}
                   />
                 </SettingRow>
                 <SettingRow icon="refreshCw" title={t("autoUpdateTitle")} desc={t("autoUpdateDesc")}>
@@ -786,12 +824,19 @@ export const SettingsPage: React.FC = () => {
                         <div className="flex items-center gap-2 text-[13.5px] font-medium">
                           <span>{t("wechatTitle")}</span>
                           {wechatStatus && (
-                            <StatusPill tone={wechatStatus.detected ? "green" : "amber"}>
+                            <StatusPill tone="amber">
                               {wechatStatus.detected
-                                ? wechatStatus.version ?? "Detected"
+                                ? settings.language === "zh-CN"
+                                  ? `${wechatStatus.version ?? "WeChatOCR"} · 当前降级 PaddleOCR`
+                                  : `${wechatStatus.version ?? "WeChatOCR"} · Fallback: PaddleOCR`
                                 : settings.language === "zh-CN"
                                 ? "未检测到 · 自动降级"
                                 : "Not Found · Auto Fallback"}
+                            </StatusPill>
+                          )}
+                          {settings.ocrEngine === "wechat" && (
+                            <StatusPill tone="amber">
+                              {settings.language === "zh-CN" ? "已选（降级运行）" : "Selected (Fallback)"}
                             </StatusPill>
                           )}
                         </div>
@@ -970,6 +1015,34 @@ export const SettingsPage: React.FC = () => {
                 </button>
               </div>
 
+              {testResult && (
+                <div
+                  className="flex items-center justify-between gap-2.5 rounded-[8px] border px-3.5 py-2.5 text-[12px]"
+                  style={
+                    testResult.ok
+                      ? {
+                          background: "var(--success-soft)",
+                          borderColor: "var(--success-border)",
+                          color: "var(--success)",
+                        }
+                      : {
+                          background: "var(--danger-soft)",
+                          borderColor: "var(--danger)",
+                          color: "var(--danger)",
+                        }
+                  }
+                >
+                  <span className="min-w-0 flex-1 break-words font-medium">{testResult.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setTestResult(null)}
+                    className="cursor-pointer rounded p-0.5 opacity-75 hover:opacity-100"
+                  >
+                    <Icon name="x" size={13} />
+                  </button>
+                </div>
+              )}
+
               <SettingRow icon="compare" title={t("autoLangTitle")} desc={t("autoLangDesc")}>
                 <StatusPill tone="blue">Auto ↔ zh-CN / en</StatusPill>
               </SettingRow>
@@ -977,7 +1050,10 @@ export const SettingsPage: React.FC = () => {
               <SectionLabel>{t("secTransProviders")}</SectionLabel>
               <div className="flex flex-col gap-1.5">
                 <div
-                  onClick={() => void patchSettings({ translateProvider: "free" })}
+                  onClick={() => {
+                    setTestResult(null);
+                    void patchSettings({ translateProvider: "free" });
+                  }}
                   className="flex cursor-pointer items-center justify-between gap-4 rounded-[8px] border px-4 py-3"
                   style={{
                     background: "var(--bg-card)",
@@ -1012,7 +1088,10 @@ export const SettingsPage: React.FC = () => {
 
                 {/* OpenAI-Compatible LLM Expander with Real DPAPI Key Storage */}
                 <div
-                  onClick={() => void patchSettings({ translateProvider: "llm" })}
+                  onClick={() => {
+                    setTestResult(null);
+                    void patchSettings({ translateProvider: "llm" });
+                  }}
                   className="overflow-hidden rounded-[8px] border"
                   style={{
                     background: "var(--bg-card)",
@@ -1120,7 +1199,10 @@ export const SettingsPage: React.FC = () => {
 
                 {/* Traditional APIs with Real DPAPI Credential Inputs */}
                 <div
-                  onClick={() => void patchSettings({ translateProvider: "classic" })}
+                  onClick={() => {
+                    setTestResult(null);
+                    void patchSettings({ translateProvider: "classic" });
+                  }}
                   className="overflow-hidden rounded-[8px] border"
                   style={{
                     background: "var(--bg-card)",
@@ -1313,7 +1395,11 @@ export const SettingsPage: React.FC = () => {
                         {checkingUpdate ? (
                           <StatusPill tone="blue">{t("updateCheckingBtn")}</StatusPill>
                         ) : updateError ? (
-                          <StatusPill tone="amber">{t("updateStatusError")}</StatusPill>
+                          <StatusPill tone="amber">
+                            {updateError.includes("暂未发现可用") || updateError.includes("尚未公开发布")
+                              ? t("updateStatusNoRelease")
+                              : t("updateStatusError")}
+                          </StatusPill>
                         ) : updateInfo?.hasUpdate ? (
                           <StatusPill tone="blue">
                             {t("updateStatusAvailable")} · v{updateInfo.latestVersion}
@@ -1553,7 +1639,19 @@ export const SettingsPage: React.FC = () => {
                 </SettingRow>
                 <SettingRow icon="code" title={t("ackTitle")} desc={t("ackDesc")}>
                   <button
-                    onClick={() => void setSettings(DEFAULT_SETTINGS)}
+                    onClick={() => {
+                      const prevLang = settings.language;
+                      void setSettings(DEFAULT_SETTINGS)
+                        .then(() =>
+                          flashToast(
+                            prevLang === "en-US"
+                              ? "Restored default settings"
+                              : "已恢复默认设置",
+                            "success"
+                          )
+                        )
+                        .catch((err) => flashToast(String(err), "error"));
+                    }}
                     className="flex h-7 cursor-pointer items-center gap-1 rounded-[6px] border px-2.5 text-[11.5px] hover:bg-[var(--bg-subtle-hover)]"
                     style={{ background: "var(--bg-card)", borderColor: "var(--border-2)" }}
                   >
@@ -1568,8 +1666,29 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       {toast && (
-        <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full border border-white/15 bg-[#121216]/94 px-4 py-1.5 text-[12px] text-[#F4F4F6] shadow-xl">
-          {toast}
+        <div
+          className="fixed bottom-5 left-1/2 z-50 max-w-[80vw] -translate-x-1/2 rounded-full border px-4 py-1.5 text-[12px] font-medium shadow-xl backdrop-blur-md"
+          style={
+            toast.tone === "success"
+              ? {
+                  background: "var(--bg-acrylic-strong)",
+                  borderColor: "var(--success-border)",
+                  color: "var(--success)",
+                }
+              : toast.tone === "error"
+              ? {
+                  background: "var(--bg-acrylic-strong)",
+                  borderColor: "var(--danger)",
+                  color: "var(--danger)",
+                }
+              : {
+                  background: "#121216F0",
+                  borderColor: "rgba(255,255,255,0.16)",
+                  color: "#F4F4F6",
+                }
+          }
+        >
+          {toast.msg}
         </div>
       )}
     </div>

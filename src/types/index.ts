@@ -106,14 +106,27 @@ export interface ArrowAnnotation {
   strokeWidth: number;
 }
 
+export type MosaicMode = "rect" | "brush";
+export type MosaicStyle = "pixel" | "solid";
+
+export interface MosaicPoint {
+  x: number;
+  y: number;
+}
+
 export interface MosaicAnnotation {
   id: string;
   type: "mosaic";
+  mode: MosaicMode;
+  style: MosaicStyle;
   x: number;
   y: number;
   w: number;
   h: number;
   blockSize: number;
+  brushSize: number;
+  color: string;
+  points?: MosaicPoint[];
 }
 
 export interface TextAnnotation {
@@ -121,6 +134,8 @@ export interface TextAnnotation {
   type: "text";
   x: number;
   y: number;
+  width: number;
+  height: number;
   text: string;
   color: string;
   fontSize: number;
