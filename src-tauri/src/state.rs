@@ -142,28 +142,106 @@ pub struct CaptureMetadata {
     pub cursor_x: i32,
     #[serde(default)]
     pub cursor_y: i32,
+    #[serde(default)]
+    pub shared_buffer_gen: Option<u64>,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<DetectedWindow>,
 }
 
+#[cfg(windows)]
+pub struct SharedCaptureBuffer {
+    shared_buf: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2SharedBuffer,
+    ptr: *mut u8,
+    capacity: usize,
+    pub generation: u64,
+}
+
+#[cfg(windows)]
+unsafe impl Send for SharedCaptureBuffer {}
+#[cfg(windows)]
+unsafe impl Sync for SharedCaptureBuffer {}
+
+#[cfg(windows)]
+impl SharedCaptureBuffer {
+    pub unsafe fn new(
+        shared_buf: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2SharedBuffer,
+        ptr: *mut u8,
+        capacity: usize,
+        generation: u64,
+    ) -> Self {
+        Self {
+            shared_buf,
+            ptr,
+            capacity,
+            generation,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn as_slice(&self, len: usize) -> &[u8] {
+        let clamped = len.min(self.capacity);
+        unsafe { std::slice::from_raw_parts(self.ptr, clamped) }
+    }
+
+    /// SAFETY: Caller must guarantee no concurrent readers/writers (synchronized via capture flow).
+    #[inline]
+    pub unsafe fn as_mut_slice(&self, len: usize) -> &mut [u8] {
+        let clamped = len.min(self.capacity);
+        std::slice::from_raw_parts_mut(self.ptr, clamped)
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            let _ = self.shared_buf.Close();
+        }
+    }
+}
+
+pub enum CapturePixels {
+    /// Tightly-packed top-down 32-bit BGRA pixels (width * height * 4 bytes).
+    OwnedBgra(Vec<u8>),
+    /// Zero-copy WebView2 shared memory buffer holding top-down 32-bit BGRA pixels.
+    #[cfg(windows)]
+    SharedBgra {
+        buf: Arc<SharedCaptureBuffer>,
+        byte_len: usize,
+    },
+}
+
+impl CapturePixels {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            CapturePixels::OwnedBgra(v) => v.as_slice(),
+            #[cfg(windows)]
+            CapturePixels::SharedBgra { buf, byte_len } => buf.as_slice(*byte_len),
+        }
+    }
+}
+
 pub struct CaptureSession {
     pub meta: CaptureMetadata,
-    /// Complete 24-bit top-down BGR BMP file (54-byte header + pixel data) ready for instant serving.
-    pub bmp_bytes: Vec<u8>,
+    /// Tightly-packed top-down 32-bit BGRA pixel buffer (either zero-copy SharedBuffer or owned Vec).
+    pub pixels: CapturePixels,
     /// Tracks whether the capture overlay has already been uncloaked/revealed for this session.
     pub revealed: bool,
 }
 
 impl CaptureSession {
-    pub fn crop_region_bgr24(
+    pub fn crop_region_bgra32(
         &self,
         x: i32,
         y: i32,
         w: u32,
         h: u32,
-    ) -> Result<(Vec<u8>, u32, u32, usize), String> {
-        crate::capture::crop_bmp24_region(
-            &self.bmp_bytes,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        crate::capture::crop_bgra32_region(
+            self.pixels.as_slice(),
             self.meta.width,
             self.meta.height,
             x,
@@ -173,10 +251,18 @@ impl CaptureSession {
         )
     }
 
+    pub fn build_bmp32_bytes(&self) -> Vec<u8> {
+        crate::capture::build_bmp32_from_bgra(
+            self.pixels.as_slice(),
+            self.meta.width,
+            self.meta.height,
+        )
+    }
+
     #[cfg(test)]
     pub fn crop_region_png(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
-        crate::capture::crop_bmp24_to_png(
-            &self.bmp_bytes,
+        crate::capture::crop_bgra32_to_png(
+            self.pixels.as_slice(),
             self.meta.width,
             self.meta.height,
             x,
@@ -217,6 +303,9 @@ pub struct PinData {
 pub struct AppState {
     pub capture: RwLock<Option<CaptureSession>>,
     pub capture_bounds: RwLock<Option<(i32, i32, u32, u32)>>,
+    #[cfg(windows)]
+    pub shared_capture_buf: RwLock<Option<Arc<SharedCaptureBuffer>>>,
+    pub capture_prewarmed: AtomicBool,
     pub capturing: AtomicBool,
     pub pins: RwLock<HashMap<String, PinData>>,
     pub standby_pin_label: RwLock<Option<String>>,
@@ -238,6 +327,9 @@ impl AppState {
         Self {
             capture: RwLock::new(None),
             capture_bounds: RwLock::new(None),
+            #[cfg(windows)]
+            shared_capture_buf: RwLock::new(None),
+            capture_prewarmed: AtomicBool::new(false),
             capturing: AtomicBool::new(false),
             pins: RwLock::new(HashMap::new()),
             standby_pin_label: RwLock::new(None),

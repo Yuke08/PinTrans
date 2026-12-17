@@ -376,12 +376,7 @@ mod win_clipboard {
         out
     }
 
-    pub fn build_dib_from_bgr24_topdown(
-        bgr24: &[u8],
-        width: u32,
-        height: u32,
-        src_stride: usize,
-    ) -> Vec<u8> {
+    pub fn build_dib_from_bgra32_topdown(bgra32: &[u8], width: u32, height: u32) -> Vec<u8> {
         let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
         let pixel_bytes = (width as usize) * (height as usize) * 4;
         let mut out = vec![0u8; header_size + pixel_bytes];
@@ -408,17 +403,15 @@ mod win_clipboard {
             );
         }
 
-        let dst_row_bytes = (width as usize) * 4;
+        let row_bytes = (width as usize) * 4;
         for y in 0..(height as usize) {
-            let src_row = &bgr24[y * src_stride..y * src_stride + (width as usize) * 3];
+            let src_row = &bgra32[y * row_bytes..(y + 1) * row_bytes];
             let dst_y = (height as usize) - 1 - y;
-            let dst_row = &mut out
-                [header_size + dst_y * dst_row_bytes..header_size + (dst_y + 1) * dst_row_bytes];
-            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[0]; // B
-                d[1] = s[1]; // G
-                d[2] = s[2]; // R
-                d[3] = 255;  // Opaque alpha
+            let dst_row =
+                &mut out[header_size + dst_y * row_bytes..header_size + (dst_y + 1) * row_bytes];
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.chunks_exact_mut(4) {
+                px[3] = 255; // Opaque alpha
             }
         }
         out
@@ -435,32 +428,32 @@ pub fn encode_rgb24_to_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8
     Ok(png_bytes)
 }
 
-pub fn copy_bgr24_region_to_clipboard(
-    bgr24: &[u8],
+pub fn bgra32_to_rgb24(bgra32: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let px_count = (width as usize) * (height as usize);
+    let mut rgb = vec![0u8; px_count * 3];
+    for (s, d) in bgra32.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+    }
+    rgb
+}
+
+pub fn copy_bgra32_region_to_clipboard(
+    bgra32: &[u8],
     width: u32,
     height: u32,
-    row_stride: usize,
 ) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("Empty image region".to_string());
     }
 
-    // Build RGB24 for fast PNG encoding (so browsers/chat apps get lossless PNG too)
-    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
-    for y in 0..(height as usize) {
-        let src_row = &bgr24[y * row_stride..y * row_stride + (width as usize) * 3];
-        let dst_row = &mut rgb[y * (width as usize) * 3..(y + 1) * (width as usize) * 3];
-        for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-        }
-    }
+    let rgb = bgra32_to_rgb24(bgra32, width, height);
     let png_bytes = encode_rgb24_to_png(&rgb, width, height).ok();
 
     #[cfg(windows)]
     {
-        let dib = win_clipboard::build_dib_from_bgr24_topdown(bgr24, width, height, row_stride);
+        let dib = win_clipboard::build_dib_from_bgra32_topdown(bgra32, width, height);
         win_clipboard::write_dib_and_png(&dib, png_bytes.as_deref())
     }
     #[cfg(not(windows))]

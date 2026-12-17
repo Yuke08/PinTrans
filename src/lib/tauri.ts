@@ -41,6 +41,16 @@ export async function notifyCaptureReady(sessionId?: string): Promise<void> {
   await invoke("capture_frame_ready", { sessionId: sessionId ?? null });
 }
 
+export async function notifyCaptureOverlayMounted(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("capture_overlay_mounted");
+}
+
+export async function notifyCapturePrewarmDone(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("capture_prewarm_done");
+}
+
 export async function notifyPinStandbyReady(label: string): Promise<void> {
   if (!isTauri()) return;
   await invoke("pin_standby_ready", { label });
