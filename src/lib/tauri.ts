@@ -288,7 +288,7 @@ export async function listSecrets(): Promise<string[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return "0.1.1";
+  if (!isTauri()) return "0.2.0";
   return invoke<string>("get_app_version");
 }
 
