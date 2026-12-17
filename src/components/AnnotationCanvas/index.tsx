@@ -1,7 +1,12 @@
-import React, { useMemo } from "react";
-import type { SelectionRect, VectorAnnotation } from "@/types";
+import React, { useEffect, useMemo, useRef } from "react";
+import type { MosaicPoint, SelectionRect, VectorAnnotation } from "@/types";
 
 export type CaptureImageSource = HTMLImageElement | HTMLCanvasElement;
+
+export const TEXT_BOX_PAD_X = 6;
+export const TEXT_BOX_PAD_Y = 4;
+export const TEXT_LINE_HEIGHT = 1.25;
+export const TEXT_FONT_FAMILY = '"Segoe UI", "Microsoft YaHei UI", sans-serif';
 
 function getSourceDims(src: CaptureImageSource | null): { w: number; h: number } {
   if (!src) return { w: 0, h: 0 };
@@ -16,234 +21,453 @@ interface AnnotationCanvasProps {
   annotations: VectorAnnotation[];
   draft: VectorAnnotation | null;
   sourceCanvas: CaptureImageSource | null;
+  editingTextId?: string | null;
 }
 
-let mosaicScratchCanvas: HTMLCanvasElement | null = null;
-function getMosaicScratchContext(w: number, h: number): CanvasRenderingContext2D | null {
-  if (!mosaicScratchCanvas) {
-    mosaicScratchCanvas = document.createElement("canvas");
+interface PixelGridEntry {
+  canvas: HTMLCanvasElement;
+  cols: number;
+  rows: number;
+  step: number;
+}
+
+let mosaicSourceScratch: HTMLCanvasElement | null = null;
+function getMosaicSourceScratch(w: number, h: number): HTMLCanvasElement {
+  if (!mosaicSourceScratch) {
+    mosaicSourceScratch = document.createElement("canvas");
   }
-  if (mosaicScratchCanvas.width !== w) mosaicScratchCanvas.width = w;
-  if (mosaicScratchCanvas.height !== h) mosaicScratchCanvas.height = h;
-  return mosaicScratchCanvas.getContext("2d", { willReadFrequently: true });
+  if (mosaicSourceScratch.width !== w) mosaicSourceScratch.width = w;
+  if (mosaicSourceScratch.height !== h) mosaicSourceScratch.height = h;
+  return mosaicSourceScratch;
+}
+
+let mosaicMaskScratch: HTMLCanvasElement | null = null;
+function getMosaicMaskScratch(w: number, h: number): HTMLCanvasElement {
+  if (!mosaicMaskScratch) {
+    mosaicMaskScratch = document.createElement("canvas");
+  }
+  if (mosaicMaskScratch.width !== w) mosaicMaskScratch.width = w;
+  if (mosaicMaskScratch.height !== h) mosaicMaskScratch.height = h;
+  return mosaicMaskScratch;
+}
+
+let textMeasureCtx: CanvasRenderingContext2D | null = null;
+function getTextMeasureContext(): CanvasRenderingContext2D | null {
+  if (!textMeasureCtx) {
+    const c = document.createElement("canvas");
+    textMeasureCtx = c.getContext("2d");
+  }
+  return textMeasureCtx;
 }
 
 /**
- * Non-destructive vector annotation layer rendered above the captured region.
- * Never mutates underlying pixels so OCR / Translation always reads raw image data.
+ * Wraps user-entered annotation text (preserving explicit newlines) to match
+ * the resizable text box width for both live display and final PNG export.
+ */
+export function wrapAnnotationText(text: string, maxWidth: number, fontSize: number): string[] {
+  const ctx = getTextMeasureContext();
+  const limit = Math.max(fontSize, maxWidth);
+  const rawLines = text.split(/\r?\n/);
+  if (!ctx) return rawLines;
+
+  ctx.font = `600 ${fontSize}px ${TEXT_FONT_FAMILY}`;
+  const out: string[] = [];
+
+  for (const raw of rawLines) {
+    if (raw.length === 0) {
+      out.push("");
+      continue;
+    }
+    let current = "";
+    for (const ch of raw) {
+      const candidate = current + ch;
+      if (current.length > 0 && ctx.measureText(candidate).width > limit) {
+        out.push(current);
+        current = ch;
+      } else {
+        current = candidate;
+      }
+    }
+    out.push(current);
+  }
+
+  return out;
+}
+
+/**
+ * Builds a compact cols × rows area-averaged pixelated tile bitmap for the current selection
+ * and block size. Cached per blockSize so live freehand brush painting runs at locked 60+ fps
+ * with zero shimmering and true area-averaged RGB redaction.
+ */
+function getOrBuildPixelGrid(
+  cache: Map<number, PixelGridEntry>,
+  source: CaptureImageSource | null,
+  selection: SelectionRect,
+  blockSize: number
+): PixelGridEntry | null {
+  const step = Math.max(4, Math.round(blockSize));
+  const existing = cache.get(step);
+  if (existing) return existing;
+
+  const selW = Math.max(1, Math.round(selection.w));
+  const selH = Math.max(1, Math.round(selection.h));
+  const cols = Math.max(1, Math.ceil(selW / step));
+  const rows = Math.max(1, Math.ceil(selH / step));
+
+  const tiny = document.createElement("canvas");
+  tiny.width = cols;
+  tiny.height = rows;
+  const tctx = tiny.getContext("2d");
+  if (!tctx) return null;
+
+  const { w: srcW, h: srcH } = getSourceDims(source);
+  let srcData: Uint8ClampedArray | null = null;
+  let rw = 0;
+  let rh = 0;
+
+  if (source && srcW > 0 && srcH > 0) {
+    const rx = Math.max(0, Math.min(srcW - 1, Math.floor(selection.x)));
+    const ry = Math.max(0, Math.min(srcH - 1, Math.floor(selection.y)));
+    rw = Math.max(1, Math.min(srcW - rx, selW));
+    rh = Math.max(1, Math.min(srcH - ry, selH));
+    const scratch = getMosaicSourceScratch(rw, rh);
+    const sctx = scratch.getContext("2d", { willReadFrequently: true });
+    if (sctx) {
+      sctx.clearRect(0, 0, rw, rh);
+      sctx.drawImage(source, rx, ry, rw, rh, 0, 0, rw, rh);
+      srcData = sctx.getImageData(0, 0, rw, rh).data;
+    }
+  }
+
+  const outImg = tctx.createImageData(cols, rows);
+  const out = outImg.data;
+
+  for (let row = 0; row < rows; row++) {
+    const y0 = srcData ? Math.min(rh - 1, row * step) : 0;
+    const y1 = srcData ? Math.min(rh, (row + 1) * step) : 0;
+    for (let col = 0; col < cols; col++) {
+      const oIdx = (row * cols + col) * 4;
+      if (srcData) {
+        const x0 = Math.min(rw - 1, col * step);
+        const x1 = Math.min(rw, (col + 1) * step);
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let count = 0;
+        for (let py = y0; py < y1; py++) {
+          let off = (py * rw + x0) * 4;
+          for (let px = x0; px < x1; px++) {
+            sumR += srcData[off];
+            sumG += srcData[off + 1];
+            sumB += srcData[off + 2];
+            count++;
+            off += 4;
+          }
+        }
+        if (count > 0) {
+          out[oIdx] = Math.round(sumR / count);
+          out[oIdx + 1] = Math.round(sumG / count);
+          out[oIdx + 2] = Math.round(sumB / count);
+          out[oIdx + 3] = 255;
+          continue;
+        }
+      }
+      out[oIdx] = 71;
+      out[oIdx + 1] = 85;
+      out[oIdx + 2] = 105;
+      out[oIdx + 3] = 255;
+    }
+  }
+
+  tctx.putImageData(outImg, 0, 0);
+  const entry: PixelGridEntry = { canvas: tiny, cols, rows, step };
+  cache.set(step, entry);
+  return entry;
+}
+
+/**
+ * Draws a smooth round-capped stroke through freehand points using quadratic midpoint
+ * interpolation so brush strokes glide continuously like a native paintbrush.
+ */
+function strokeSmoothBrush(
+  ctx: CanvasRenderingContext2D,
+  points: MosaicPoint[],
+  brushSize: number,
+  color: string
+): void {
+  if (points.length === 0) return;
+  if (points.length === 1) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(points[0].x, points[0].y, brushSize * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = brushSize;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  if (points.length === 2) {
+    ctx.lineTo(points[1].x, points[1].y);
+  } else {
+    for (let i = 1; i < points.length - 1; i++) {
+      const midX = (points[i].x + points[i + 1].x) * 0.5;
+      const midY = (points[i].y + points[i + 1].y) * 0.5;
+      ctx.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
+    }
+    const last = points[points.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+  ctx.stroke();
+}
+
+function drawAnnotationsOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  sourceCanvas: CaptureImageSource | null,
+  selection: SelectionRect,
+  items: VectorAnnotation[],
+  pixelGridCache: Map<number, PixelGridEntry>,
+  opts?: {
+    draftId?: string | null;
+    editingTextId?: string | null;
+  }
+): void {
+  for (const item of items) {
+    if (item.type === "mosaic") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      ctx.clip();
+      ctx.globalAlpha = 1;
+
+      if (item.style === "solid") {
+        if (item.mode === "brush") {
+          strokeSmoothBrush(ctx, item.points ?? [], item.brushSize, item.color);
+        } else {
+          const x = item.w < 0 ? item.x + item.w : item.x;
+          const y = item.h < 0 ? item.y + item.h : item.y;
+          const w = Math.abs(item.w);
+          const h = Math.abs(item.h);
+          if (w >= 1 && h >= 1) {
+            const ix = Math.floor(x);
+            const iy = Math.floor(y);
+            const iw = Math.max(1, Math.ceil(x + w) - ix);
+            const ih = Math.max(1, Math.ceil(y + h) - iy);
+            ctx.fillStyle = item.color;
+            ctx.fillRect(ix, iy, iw, ih);
+          }
+          if (opts?.draftId === item.id && w > 2 && h > 2) {
+            ctx.strokeStyle = "#38BDF8";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(x, y, w, h);
+          }
+        }
+      } else {
+        const grid = getOrBuildPixelGrid(pixelGridCache, sourceCanvas, selection, item.blockSize);
+        if (grid) {
+          if (item.mode === "brush") {
+            const pts = item.points ?? [];
+            if (pts.length > 0) {
+              const pad = Math.ceil(item.brushSize * 0.5) + 4;
+              let minX = pts[0].x;
+              let maxX = pts[0].x;
+              let minY = pts[0].y;
+              let maxY = pts[0].y;
+              for (let i = 1; i < pts.length; i++) {
+                const p = pts[i];
+                if (p.x < minX) minX = p.x;
+                if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y;
+                if (p.y > maxY) maxY = p.y;
+              }
+              const bx0 = Math.max(0, Math.floor(minX - pad));
+              const by0 = Math.max(0, Math.floor(minY - pad));
+              const bx1 = Math.min(width, Math.ceil(maxX + pad));
+              const by1 = Math.min(height, Math.ceil(maxY + pad));
+              const bw = bx1 - bx0;
+              const bh = by1 - by0;
+              if (bw > 0 && bh > 0) {
+                const maskCanvas = getMosaicMaskScratch(bw, bh);
+                const mctx = maskCanvas.getContext("2d");
+                if (mctx) {
+                  mctx.save();
+                  mctx.clearRect(0, 0, bw, bh);
+                  mctx.translate(-bx0, -by0);
+                  mctx.globalCompositeOperation = "source-over";
+                  strokeSmoothBrush(mctx, pts, item.brushSize, "#000000");
+                  mctx.globalCompositeOperation = "source-in";
+                  mctx.imageSmoothingEnabled = false;
+                  mctx.drawImage(
+                    grid.canvas,
+                    0,
+                    0,
+                    grid.cols,
+                    grid.rows,
+                    0,
+                    0,
+                    grid.cols * grid.step,
+                    grid.rows * grid.step
+                  );
+                  mctx.restore();
+                  ctx.drawImage(maskCanvas, bx0, by0);
+                }
+              }
+            }
+          } else {
+            const x = item.w < 0 ? item.x + item.w : item.x;
+            const y = item.h < 0 ? item.y + item.h : item.y;
+            const w = Math.abs(item.w);
+            const h = Math.abs(item.h);
+            if (w >= 2 && h >= 2) {
+              const ix = Math.floor(x);
+              const iy = Math.floor(y);
+              const iw = Math.max(1, Math.ceil(x + w) - ix);
+              const ih = Math.max(1, Math.ceil(y + h) - iy);
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(ix, iy, iw, ih);
+              ctx.clip();
+              ctx.imageSmoothingEnabled = false;
+              ctx.drawImage(
+                grid.canvas,
+                0,
+                0,
+                grid.cols,
+                grid.rows,
+                0,
+                0,
+                grid.cols * grid.step,
+                grid.rows * grid.step
+              );
+              ctx.restore();
+            }
+            if (opts?.draftId === item.id && w > 2 && h > 2) {
+              ctx.strokeStyle = "#38BDF8";
+              ctx.lineWidth = 1.5;
+              ctx.setLineDash([4, 3]);
+              ctx.strokeRect(x, y, w, h);
+            }
+          }
+        }
+      }
+
+      ctx.restore();
+    } else if (item.type === "rect") {
+      const x = item.w < 0 ? item.x + item.w : item.x;
+      const y = item.h < 0 ? item.y + item.h : item.y;
+      ctx.save();
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = item.strokeWidth;
+      ctx.beginPath();
+      ctx.roundRect(x, y, Math.abs(item.w), Math.abs(item.h), 4);
+      ctx.stroke();
+      ctx.restore();
+    } else if (item.type === "arrow") {
+      const angle = Math.atan2(item.y2 - item.y1, item.x2 - item.x1);
+      const headLen = Math.max(12, item.strokeWidth * 4.2);
+      ctx.save();
+      ctx.strokeStyle = item.color;
+      ctx.fillStyle = item.color;
+      ctx.lineWidth = item.strokeWidth;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(item.x1, item.y1);
+      ctx.lineTo(item.x2, item.y2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(item.x2, item.y2);
+      ctx.lineTo(
+        item.x2 - headLen * Math.cos(angle - Math.PI / 6),
+        item.y2 - headLen * Math.sin(angle - Math.PI / 6)
+      );
+      ctx.lineTo(
+        item.x2 - headLen * Math.cos(angle + Math.PI / 6),
+        item.y2 - headLen * Math.sin(angle + Math.PI / 6)
+      );
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (item.type === "text") {
+      if (opts?.editingTextId && item.id === opts.editingTextId) continue;
+      const innerW = Math.max(item.fontSize, item.width - TEXT_BOX_PAD_X * 2);
+      const lines = wrapAnnotationText(item.text, innerW, item.fontSize);
+      const lineHeightPx = item.fontSize * TEXT_LINE_HEIGHT;
+      ctx.save();
+      ctx.font = `600 ${item.fontSize}px ${TEXT_FONT_FAMILY}`;
+      ctx.textBaseline = "top";
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "rgba(0,0,0,0.45)";
+      ctx.fillStyle = item.color;
+      lines.forEach((line, idx) => {
+        const lx = item.x + TEXT_BOX_PAD_X;
+        const ly = item.y + TEXT_BOX_PAD_Y + idx * lineHeightPx;
+        if (line) {
+          ctx.strokeText(line, lx, ly);
+          ctx.fillText(line, lx, ly);
+        }
+      });
+      ctx.restore();
+    }
+  }
+}
+
+/**
+ * High-FPS 2D canvas annotation layer rendered directly over the captured region.
+ * Shares the exact rendering pipeline as exportSelectionPng so live preview and
+ * final exported PNG are pixel-for-pixel identical.
  */
 export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = React.memo(({
   selection,
   annotations,
   draft,
   sourceCanvas,
+  editingTextId,
 }) => {
-  const all = useMemo(
-    () => (draft ? [...annotations, draft] : annotations),
-    [annotations, draft]
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const pixelGridCache = useMemo(
+    () => new Map<number, PixelGridEntry>(),
+    [sourceCanvas, selection.x, selection.y, selection.w, selection.h]
   );
 
-  // Cache sampled mosaic blocks per committed annotation to avoid re-sampling during mousemove
-  const mosaicCache = useMemo(() => {
-    const map = new Map<string, MosaicBlock[]>();
-    for (const item of all) {
-      if (item.type === "mosaic") {
-        const x = item.w < 0 ? item.x + item.w : item.x;
-        const y = item.h < 0 ? item.y + item.h : item.y;
-        const w = Math.abs(item.w);
-        const h = Math.abs(item.h);
-        map.set(item.id, buildMosaicBlocksFast(sourceCanvas, selection, x, y, w, h, item.blockSize));
-      }
-    }
-    return map;
-  }, [all, sourceCanvas, selection]);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const w = Math.max(1, Math.round(selection.w));
+    const h = Math.max(1, Math.round(selection.h));
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, w, h);
+    const items = draft ? [...annotations, draft] : annotations;
+    if (items.length === 0) return;
+
+    drawAnnotationsOnCanvas(ctx, w, h, sourceCanvas, selection, items, pixelGridCache, {
+      draftId: draft?.id ?? null,
+      editingTextId: editingTextId ?? null,
+    });
+  }, [selection, annotations, draft, sourceCanvas, editingTextId, pixelGridCache]);
 
   return (
-    <svg
-      className="pointer-events-none absolute inset-0 h-full w-full"
-      viewBox={`0 0 ${selection.w} ${selection.h}`}
-      fill="none"
-    >
-      {all.map((item) => {
-        if (item.type === "rect") {
-          const x = item.w < 0 ? item.x + item.w : item.x;
-          const y = item.h < 0 ? item.y + item.h : item.y;
-          const w = Math.abs(item.w);
-          const h = Math.abs(item.h);
-          return (
-            <rect
-              key={item.id}
-              x={x}
-              y={y}
-              width={w}
-              height={h}
-              rx={4}
-              stroke={item.color}
-              strokeWidth={item.strokeWidth}
-            />
-          );
-        }
-
-        if (item.type === "arrow") {
-          const dx = item.x2 - item.x1;
-          const dy = item.y2 - item.y1;
-          const angle = Math.atan2(dy, dx);
-          const headLen = Math.max(12, item.strokeWidth * 4.2);
-          const p1x = item.x2 - headLen * Math.cos(angle - Math.PI / 6);
-          const p1y = item.y2 - headLen * Math.sin(angle - Math.PI / 6);
-          const p2x = item.x2 - headLen * Math.cos(angle + Math.PI / 6);
-          const p2y = item.y2 - headLen * Math.sin(angle + Math.PI / 6);
-          return (
-            <g key={item.id}>
-              <line
-                x1={item.x1}
-                y1={item.y1}
-                x2={item.x2}
-                y2={item.y2}
-                stroke={item.color}
-                strokeWidth={item.strokeWidth}
-                strokeLinecap="round"
-              />
-              <polygon
-                points={`${item.x2},${item.y2} ${p1x},${p1y} ${p2x},${p2y}`}
-                fill={item.color}
-              />
-            </g>
-          );
-        }
-
-        if (item.type === "mosaic") {
-          const blocks = mosaicCache.get(item.id) ?? [];
-          const mx = item.w < 0 ? item.x + item.w : item.x;
-          const my = item.h < 0 ? item.y + item.h : item.y;
-          const mw = Math.abs(item.w);
-          const mh = Math.abs(item.h);
-          const isDraft = draft?.id === item.id;
-          return (
-            <g key={item.id}>
-              {blocks.map((b, idx) => (
-                <rect key={idx} x={b.x} y={b.y} width={b.w} height={b.h} fill={b.fill} />
-              ))}
-              {isDraft && mw > 2 && mh > 2 && (
-                <rect
-                  x={mx}
-                  y={my}
-                  width={mw}
-                  height={mh}
-                  stroke="#38BDF8"
-                  strokeWidth={1.5}
-                  strokeDasharray="4 3"
-                />
-              )}
-            </g>
-          );
-        }
-
-        if (item.type === "text") {
-          return (
-            <text
-              key={item.id}
-              x={item.x}
-              y={item.y}
-              fill={item.color}
-              fontSize={item.fontSize}
-              fontWeight={600}
-              dominantBaseline="hanging"
-              fontFamily="Segoe UI, Microsoft YaHei UI, sans-serif"
-              style={{ paintOrder: "stroke", stroke: "rgba(0,0,0,0.55)", strokeWidth: 2.5 }}
-            >
-              {item.text}
-            </text>
-          );
-        }
-
-        return null;
-      })}
-    </svg>
+    <canvas
+      ref={canvasRef}
+      className="pointer-events-none absolute inset-0 block h-full w-full"
+    />
   );
 });
 
-interface MosaicBlock {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  fill: string;
-}
-
 /**
- * Samples ONLY the mosaic bounding box via a tiny offscreen canvas and computes true
- * area-averaged RGB blocks so ClearType text strokes are cleanly redacted without
- * single-pixel color-fringe glitches.
- */
-export function buildMosaicBlocksFast(
-  source: CaptureImageSource | null,
-  selection: SelectionRect,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  blockSize: number
-): MosaicBlock[] {
-  const blocks: MosaicBlock[] = [];
-  if (w < 2 || h < 2) return blocks;
-  const step = Math.max(12, Math.round(blockSize));
-  const { w: srcW, h: srcH } = getSourceDims(source);
-
-  let imgData: ImageData | null = null;
-  let rw = 0;
-  let rh = 0;
-
-  if (source && srcW > 0 && srcH > 0) {
-    const rx = Math.max(0, Math.min(srcW - 1, Math.floor(selection.x + x)));
-    const ry = Math.max(0, Math.min(srcH - 1, Math.floor(selection.y + y)));
-    rw = Math.max(1, Math.min(srcW - rx, Math.ceil(w)));
-    rh = Math.max(1, Math.min(srcH - ry, Math.ceil(h)));
-    const scratchCtx = getMosaicScratchContext(rw, rh);
-    if (scratchCtx) {
-      scratchCtx.clearRect(0, 0, rw, rh);
-      scratchCtx.drawImage(source, rx, ry, rw, rh, 0, 0, rw, rh);
-      imgData = scratchCtx.getImageData(0, 0, rw, rh);
-    }
-  }
-
-  for (let by = y; by < y + h; by += step) {
-    for (let bx = x; bx < x + w; bx += step) {
-      const bw = Math.min(step, x + w - bx);
-      const bh = Math.min(step, y + h - by);
-      let fill = "#475569";
-      if (imgData) {
-        const lx0 = Math.max(0, Math.min(rw - 1, Math.floor(bx - x)));
-        const ly0 = Math.max(0, Math.min(rh - 1, Math.floor(by - y)));
-        const lx1 = Math.max(lx0 + 1, Math.min(rw, Math.ceil(bx - x + bw)));
-        const ly1 = Math.max(ly0 + 1, Math.min(rh, Math.ceil(by - y + bh)));
-        const data = imgData.data;
-        let sumR = 0;
-        let sumG = 0;
-        let sumB = 0;
-        let count = 0;
-        for (let py = ly0; py < ly1; py++) {
-          let rowOff = (py * rw + lx0) * 4;
-          for (let px = lx0; px < lx1; px++) {
-            sumR += data[rowOff];
-            sumG += data[rowOff + 1];
-            sumB += data[rowOff + 2];
-            count++;
-            rowOff += 4;
-          }
-        }
-        if (count > 0) {
-          fill = `rgb(${Math.round(sumR / count)},${Math.round(sumG / count)},${Math.round(sumB / count)})`;
-        }
-      }
-      blocks.push({ x: bx, y: by, w: bw + 0.6, h: bh + 0.6, fill });
-    }
-  }
-  return blocks;
-}
-
-/**
- * Composites raw cropped screenshot pixels + independent vector annotations into final PNG bytes.
+ * Permanently rasterizes and flattens the cropped screenshot + all annotations (including
+ * destructive pixel/solid mosaic redactions) into single-layer PNG bytes with zero original
+ * pixel data preserved beneath mosaicked regions.
  */
 export async function exportSelectionPng(
   sourceCanvas: CaptureImageSource,
@@ -267,57 +491,17 @@ export async function exportSelectionPng(
     out.height
   );
 
-  for (const item of annotations) {
-    if (item.type === "mosaic") {
-      const x = item.w < 0 ? item.x + item.w : item.x;
-      const y = item.h < 0 ? item.y + item.h : item.y;
-      const w = Math.abs(item.w);
-      const h = Math.abs(item.h);
-      const blocks = buildMosaicBlocksFast(sourceCanvas, selection, x, y, w, h, item.blockSize);
-      for (const b of blocks) {
-        ctx.fillStyle = b.fill;
-        ctx.fillRect(b.x, b.y, b.w, b.h);
-      }
-    } else if (item.type === "rect") {
-      const x = item.w < 0 ? item.x + item.w : item.x;
-      const y = item.h < 0 ? item.y + item.h : item.y;
-      ctx.strokeStyle = item.color;
-      ctx.lineWidth = item.strokeWidth;
-      ctx.beginPath();
-      ctx.roundRect(x, y, Math.abs(item.w), Math.abs(item.h), 4);
-      ctx.stroke();
-    } else if (item.type === "arrow") {
-      const angle = Math.atan2(item.y2 - item.y1, item.x2 - item.x1);
-      const headLen = Math.max(12, item.strokeWidth * 4.2);
-      ctx.strokeStyle = item.color;
-      ctx.fillStyle = item.color;
-      ctx.lineWidth = item.strokeWidth;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(item.x1, item.y1);
-      ctx.lineTo(item.x2, item.y2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(item.x2, item.y2);
-      ctx.lineTo(
-        item.x2 - headLen * Math.cos(angle - Math.PI / 6),
-        item.y2 - headLen * Math.sin(angle - Math.PI / 6)
-      );
-      ctx.lineTo(
-        item.x2 - headLen * Math.cos(angle + Math.PI / 6),
-        item.y2 - headLen * Math.sin(angle + Math.PI / 6)
-      );
-      ctx.closePath();
-      ctx.fill();
-    } else if (item.type === "text") {
-      ctx.font = `600 ${item.fontSize}px "Segoe UI", "Microsoft YaHei UI", sans-serif`;
-      ctx.textBaseline = "top";
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = "rgba(0,0,0,0.55)";
-      ctx.strokeText(item.text, item.x, item.y);
-      ctx.fillStyle = item.color;
-      ctx.fillText(item.text, item.x, item.y);
-    }
+  if (annotations.length > 0) {
+    const exportGridCache = new Map<number, PixelGridEntry>();
+    drawAnnotationsOnCanvas(
+      ctx,
+      out.width,
+      out.height,
+      sourceCanvas,
+      selection,
+      annotations,
+      exportGridCache
+    );
   }
 
   const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, "image/png"));
