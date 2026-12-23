@@ -323,6 +323,8 @@ async fn reveal_cloaked_capture_window(
                         0,
                         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
                     );
+                    // Wait for DWM to latch WebView2's committed DirectComposition frame before uncloaking
+                    let _ = DwmFlush();
                     set_window_cloaked(hwnd, false);
                     let _ = SetForegroundWindow(hwnd);
                 }
@@ -709,8 +711,13 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
 
     #[cfg(windows)]
     let shared_buf = {
-        if let Some((_, _, vw, vh)) = initial_bounds {
-            ensure_shared_capture_buffer(app, &cap_win, (vw as usize) * (vh as usize) * 4).await
+        let overlay_mounted = app.state::<AppState>().capture_prewarmed.load(Ordering::SeqCst);
+        if overlay_mounted {
+            if let Some((_, _, vw, vh)) = initial_bounds {
+                ensure_shared_capture_buffer(app, &cap_win, (vw as usize) * (vh as usize) * 4).await
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -772,10 +779,11 @@ pub async fn trigger_capture(app: &AppHandle, mode: String) -> Result<(), String
 
     let _ = app.emit_to("capture", "capture:ready", &meta);
 
-    // Safety watchdog: if frontend fails to ack within 450ms, uncloak the overlay anyway
+    // Safety watchdog: if frontend fails to ack within 1200ms (allowing cold WebGL2 shader compile
+    // when user triggers capture immediately at launch), uncloak the overlay anyway.
     let app_fallback = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         let needs_reveal = {
             let state = app_fallback.state::<AppState>();
             let guard = state.capture.read();

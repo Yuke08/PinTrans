@@ -273,7 +273,7 @@ interface BgWebGlState {
 
 function initBgWebGl(canvas: HTMLCanvasElement): BgWebGlState | null {
   const opts: WebGLContextAttributes = {
-    alpha: false,
+    alpha: true,
     antialias: false,
     depth: false,
     stencil: false,
@@ -447,6 +447,7 @@ export const CaptureOverlay: React.FC = () => {
 
   const fallbackBlobUrlRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const lastSessionIdRef = useRef<string | null>(null);
   const trSeqRef = useRef(0);
   const actionBusyRef = useRef(false);
   const textBoxSeqRef = useRef(0);
@@ -709,6 +710,8 @@ export const CaptureOverlay: React.FC = () => {
 
   const loadSessionImage = useCallback(
     async (meta: CaptureMetadata) => {
+      if (lastSessionIdRef.current === meta.sessionId) return;
+      lastSessionIdRef.current = meta.sessionId;
       const seq = ++loadSeqRef.current;
       actionBusyRef.current = false;
       revokeFallbackUrl();
@@ -744,6 +747,8 @@ export const CaptureOverlay: React.FC = () => {
             const frameSlice =
               view.byteLength === neededBytes ? view : view.subarray(0, neededBytes);
             uploadAndDrawBgra(glState, canvas, meta.width, meta.height, frameSlice);
+            // Ensure GPU texture upload and quad draw finish before awaiting compositor commit
+            glState.gl.finish();
             sharedBufDimsRef.current = { w: meta.width, h: meta.height };
             flushSync(() => {
               clearOverlayState();
@@ -871,6 +876,8 @@ export const CaptureOverlay: React.FC = () => {
       const fnPrewarm = await win.listen<{ width: number; height: number }>(
         "capture:prewarm",
         async (event) => {
+          // Never overwrite an already-active capture session if user triggered capture during startup
+          if (loadSeqRef.current > 0) return;
           const { width, height } = event.payload;
           const canvas = bgCanvasRef.current;
           const glState = ensureBgWebGl();
@@ -888,9 +895,14 @@ export const CaptureOverlay: React.FC = () => {
             if (initSlice) {
               uploadAndDrawBgra(glState, canvas, width, height, initSlice);
             }
+            // Clear the prewarmed framebuffer back to 100% transparent so the idle swapchain
+            // never holds a solid-black frame before the first real screenshot latches.
+            glState.gl.clearColor(0, 0, 0, 0);
+            glState.gl.clear(glState.gl.COLOR_BUFFER_BIT);
             glState.gl.finish();
           }
           await waitForCommittedPaint();
+          if (loadSeqRef.current > 0) return;
           await notifyCapturePrewarmDone();
         }
       );
@@ -911,6 +923,7 @@ export const CaptureOverlay: React.FC = () => {
 
       const fnClear = await win.listen("capture:clear", () => {
         loadSeqRef.current += 1;
+        lastSessionIdRef.current = null;
         actionBusyRef.current = false;
         setSession(null);
         clearOverlayState();
@@ -918,6 +931,12 @@ export const CaptureOverlay: React.FC = () => {
         revokeFallbackUrl();
         if (bgImgRef.current) {
           bgImgRef.current.removeAttribute("src");
+        }
+        if (bgGlRef.current) {
+          const { gl } = bgGlRef.current;
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.flush();
         }
       });
       if (disposed) {
