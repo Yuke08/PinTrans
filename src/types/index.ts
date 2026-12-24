@@ -194,10 +194,23 @@ export interface OcrResult {
 
 export interface WeChatOcrStatus {
   detected: boolean;
+  runnable: boolean;
+  source: "standalone" | "bundled" | "local-v3" | "local-v4" | null;
   version: string | null;
   ocrPath: string | null;
   mmmojoPath: string | null;
   note: string;
+}
+
+export interface WeChatOcrDownloadProgress {
+  percent: number;
+  currentFile: string;
+  fileIndex: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  status: "downloading" | "verifying" | "done" | "error";
+  error?: string | null;
 }
 
 export interface OcrModelInfo {

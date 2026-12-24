@@ -83,6 +83,19 @@ async fn ensure_shared_capture_buffer(
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<Arc<SharedCaptureBuffer>>>();
     let app_for_cb = app.clone();
     let res = cap_win.with_webview(move |wv| {
+        // Re-check inside the main-thread callback so concurrent callers (startup prewarm vs
+        // immediate F1) never allocate duplicate buffers or replace a newly-created one.
+        {
+            let state = app_for_cb.state::<AppState>();
+            let guard = state.shared_capture_buf.read();
+            if let Some(existing) = guard.as_ref() {
+                if existing.capacity() >= needed_bytes {
+                    let _ = tx.send(Some(existing.clone()));
+                    return;
+                }
+            }
+        }
+
         let created = (|| -> Result<Arc<SharedCaptureBuffer>, String> {
             unsafe {
                 let env12: ICoreWebView2Environment12 = wv
@@ -130,13 +143,12 @@ async fn ensure_shared_capture_buffer(
                 }
 
                 let arc = Arc::new(SharedCaptureBuffer::new(shared_buf, ptr, needed_bytes, gen));
-                let old_buf = {
+                {
                     let state = app_for_cb.state::<AppState>();
                     let mut guard = state.shared_capture_buf.write();
-                    guard.replace(arc.clone())
-                };
-                if let Some(old) = old_buf {
-                    old.close();
+                    // Old Arc (if any) closes its COM SharedBuffer safely in Drop once all active
+                    // capture sessions holding a clone release it (zero use-after-unmap).
+                    let _ = guard.replace(arc.clone());
                 }
                 Ok(arc)
             }
@@ -481,9 +493,15 @@ pub async fn on_capture_overlay_mounted(app: &AppHandle) {
 
     #[cfg(windows)]
     {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
         let win_clone = cap_win.clone();
+        let app_check = app.clone();
         let _ = app.run_on_main_thread(move || {
+            let st = app_check.state::<AppState>();
+            if st.capturing.load(Ordering::SeqCst) || st.capture.read().is_some() {
+                let _ = tx.send(false);
+                return;
+            }
             if let Ok(raw_hwnd) = win_clone.hwnd() {
                 unsafe {
                     let hwnd = HWND(raw_hwnd.0);
@@ -495,9 +513,15 @@ pub async fn on_capture_overlay_mounted(app: &AppHandle) {
                     let _ = SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, ow, oh, SWP_NOACTIVATE);
                 }
             }
-            let _ = tx.send(());
+            let _ = tx.send(true);
         });
-        let _ = rx.await;
+        if !rx.await.unwrap_or(false) {
+            return;
+        }
+    }
+
+    if state.capturing.load(Ordering::SeqCst) || state.capture.read().is_some() {
+        return;
     }
 
     // Wake WebView2 compositor while 100% cloaked & click-through so GPU swapchain + WebGL2 warm up
@@ -531,9 +555,15 @@ pub async fn finish_capture_prewarm(app: &AppHandle) {
 
     #[cfg(windows)]
     {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
         let win_clone = cap_win.clone();
+        let app_check = app.clone();
         let _ = app.run_on_main_thread(move || {
+            let st = app_check.state::<AppState>();
+            if st.capturing.load(Ordering::SeqCst) || st.capture.read().is_some() {
+                let _ = tx.send(false);
+                return;
+            }
             if let Ok(raw_hwnd) = win_clone.hwnd() {
                 unsafe {
                     let hwnd = HWND(raw_hwnd.0);
@@ -541,9 +571,11 @@ pub async fn finish_capture_prewarm(app: &AppHandle) {
                     set_window_passthrough(hwnd, false);
                 }
             }
-            let _ = tx.send(());
+            let _ = tx.send(true);
         });
-        let _ = rx.await;
+        if !rx.await.unwrap_or(false) {
+            return;
+        }
     }
 
     // Re-check before hiding so we never hide an active capture session
@@ -1278,6 +1310,7 @@ pub fn open_settings_window(app: &AppHandle) {
 
 pub fn quit_cleanly(app: &AppHandle) {
     persist_settings_window_position(app);
+    app.state::<AppState>().ocr.shutdown();
     for (_label, win) in app.webview_windows() {
         let _ = win.destroy();
     }

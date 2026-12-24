@@ -465,6 +465,28 @@ async fn detect_wechat_ocr(state: State<'_, AppState>) -> Result<WeChatOcrStatus
 }
 
 #[tauri::command]
+async fn download_wechat_ocr_runtime(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mirror: Option<String>,
+) -> Result<WeChatOcrStatus, String> {
+    ocr::wechat::download_standalone_runtime(
+        &app,
+        mirror.as_deref().unwrap_or("mirror"),
+        Some(&state.resource_dir),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_wechat_ocr_runtime(state: State<'_, AppState>) -> Result<WeChatOcrStatus, String> {
+    let rd = state.resource_dir.clone();
+    tokio::task::spawn_blocking(move || ocr::wechat::delete_standalone_runtime(Some(&rd)))
+        .await
+        .map_err(|e| format!("Delete WeChatOCR runtime panicked: {e}"))?
+}
+
+#[tauri::command]
 fn list_ocr_models(state: State<AppState>) -> Vec<OcrModelInfo> {
     model_mgr::list_models(&state.resource_dir)
 }
@@ -739,6 +761,8 @@ pub fn run() {
             save_secret,
             list_secrets,
             detect_wechat_ocr,
+            download_wechat_ocr_runtime,
+            delete_wechat_ocr_runtime,
             list_ocr_models,
             download_ocr_model,
             delete_ocr_model,
@@ -1131,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wechat_ocr_selection_reports_explicit_fallback_notice() {
+    fn test_wechat_ocr_selection_runs_or_degrades_cleanly() {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_pixel(64, 32, Rgba([255, 255, 255, 255]));
         let mut png_bytes = Vec::new();
@@ -1142,16 +1166,106 @@ mod tests {
         .unwrap();
 
         let ocr = ocr::OcrService::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let status = ocr.detect_wechat();
         let res = ocr
             .recognize(&png_bytes, "wechat", "ch")
-            .expect("OCR with wechat preference should degrade cleanly to PaddleOCR");
-        let notice = res
-            .fallback_notice
-            .expect("WeChatOCR fallback must provide an explicit notice");
-        assert!(
-            notice.contains("降级") && notice.contains("PaddleOCR"),
-            "Fallback notice must clearly state degradation to PaddleOCR: {notice}"
-        );
-        assert!(res.engine_used.contains("PaddleOCR"));
+            .expect("OCR with wechat preference must succeed or degrade cleanly to PaddleOCR");
+
+        if status.runnable {
+            assert_eq!(res.engine_used, "WeChatOCR");
+            assert!(
+                res.fallback_notice.is_none(),
+                "Runnable WeChatOCR should not report fallback notice: {:?}",
+                res.fallback_notice
+            );
+
+            // End-to-end verification on a real desktop capture (cold + warm persistent worker)
+            let session = capture::capture_virtual_screen("ocr".to_string(), None)
+                .expect("Capture screen for WeChatOCR test");
+            let screen_png = session.encode_png().expect("Encode screen PNG");
+            let r1 = ocr
+                .recognize(&screen_png, "wechat", "ch")
+                .expect("WeChatOCR cold screen capture must succeed");
+            assert_eq!(r1.engine_used, "WeChatOCR");
+            assert!(r1.fallback_notice.is_none());
+            let r2 = ocr
+                .recognize(&screen_png, "wechat", "ch")
+                .expect("WeChatOCR warm persistent capture must succeed");
+            assert_eq!(r2.engine_used, "WeChatOCR");
+            assert!(r2.fallback_notice.is_none());
+            let sample: Vec<&str> = r2.raw_lines.iter().take(6).map(|l| l.text.as_str()).collect();
+            println!(
+                "[TEST OK] Live WeChatOCR -> call1={}ms, call2(warm)={}ms, lines={}, paras={}, sample={:?}",
+                r1.elapsed_ms,
+                r2.elapsed_ms,
+                r2.raw_lines.len(),
+                r2.paragraphs.len(),
+                sample
+            );
+            ocr.shutdown();
+        } else {
+            let notice = res
+                .fallback_notice
+                .expect("Unavailable WeChatOCR fallback must provide an explicit notice");
+            assert!(
+                notice.contains("降级") && notice.contains("PaddleOCR"),
+                "Fallback notice must clearly state degradation to PaddleOCR: {notice}"
+            );
+            assert!(res.engine_used.contains("PaddleOCR"));
+        }
+    }
+
+    #[test]
+    fn test_wechat_ocr_reading_order_sort_never_panics_on_staggered_boxes() {
+        use layout::{BBox, OcrLine};
+
+        let mut lines: Vec<OcrLine> = Vec::new();
+        for k in 0..40 {
+            for (x, dy) in [(200.0f32, 0.0f32), (100.0, 8.0), (50.0, 16.0)] {
+                let y = (k * 30) as f32 + dy;
+                lines.push(OcrLine {
+                    id: String::new(),
+                    text: format!("k{k}-{x}"),
+                    confidence: 0.99,
+                    quad: [(x, y), (x + 40.0, y), (x + 40.0, y + 20.0), (x, y + 20.0)],
+                    bbox: BBox {
+                        x,
+                        y,
+                        width: 40.0,
+                        height: 20.0,
+                    },
+                });
+            }
+        }
+        // Reversed staggered boxes previously triggered a driftsort panic on rustc >= 1.81
+        lines.reverse();
+        let sorted = ocr::wechat::sort_ocr_lines_reading_order(lines);
+        assert_eq!(sorted.len(), 120);
+        assert_eq!(sorted[0].id, "l-0");
+        assert_eq!(sorted[119].id, "l-119");
+        // Verify first two boxes in row 0 (y=0 and y=8, within tol=10) are ordered left-to-right (x=100 before x=200)
+        assert!(sorted[0].bbox.x < sorted[1].bbox.x);
+    }
+
+    #[test]
+    fn test_wechat_zip_extractor_rejects_corrupt_archive_and_oversized_cd() {
+        let tmp_dir = std::env::temp_dir().join(format!("pintrans_zip_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Corrupt non-ZIP payload
+        let bad_zip = tmp_dir.join("bad.nupkg");
+        std::fs::write(&bad_zip, b"not a zip file at all 1234567890").unwrap();
+        assert!(ocr::wechat::extract_wco_data_from_zip(&bad_zip, &tmp_dir).is_err());
+
+        // 2. Crafted EOCD claiming 512MB central directory on a 22-byte file must fail cleanly (no OOM)
+        let oom_zip = tmp_dir.join("oom.nupkg");
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        eocd[12..16].copy_from_slice(&(512u32 * 1024 * 1024).to_le_bytes());
+        eocd[16..20].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&oom_zip, &eocd).unwrap();
+        assert!(ocr::wechat::extract_wco_data_from_zip(&oom_zip, &tmp_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

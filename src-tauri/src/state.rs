@@ -194,8 +194,11 @@ impl SharedCaptureBuffer {
         let clamped = len.min(self.capacity);
         std::slice::from_raw_parts_mut(self.ptr, clamped)
     }
+}
 
-    pub fn close(&self) {
+#[cfg(windows)]
+impl Drop for SharedCaptureBuffer {
+    fn drop(&mut self) {
         unsafe {
             let _ = self.shared_buf.Close();
         }

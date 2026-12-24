@@ -808,10 +808,14 @@ export const CaptureOverlay: React.FC = () => {
           if (seq !== loadSeqRef.current) return;
         }
 
-        if (ok) {
-          setImageReady(true);
-          applyInitialWindowHit();
+        if (!ok) {
+          // Never uncloak an empty transparent fullscreen window that would invisibly eat clicks
+          await dismissCapture();
+          return;
         }
+
+        setImageReady(true);
+        applyInitialWindowHit();
 
         await waitForCommittedPaint();
         if (seq !== loadSeqRef.current) return;
@@ -820,7 +824,7 @@ export const CaptureOverlay: React.FC = () => {
       } catch (err) {
         console.error("Failed to load capture image:", err);
         if (seq === loadSeqRef.current) {
-          await notifyCaptureReady(meta.sessionId);
+          await dismissCapture();
         }
       }
     },

@@ -256,6 +256,16 @@ export async function detectWeChatOcr(): Promise<WeChatOcrStatus | null> {
   return invoke<WeChatOcrStatus>("detect_wechat_ocr");
 }
 
+export async function downloadWeChatOcrRuntime(
+  mirror: "mirror" | "github" = "mirror"
+): Promise<WeChatOcrStatus> {
+  return invoke<WeChatOcrStatus>("download_wechat_ocr_runtime", { mirror });
+}
+
+export async function deleteWeChatOcrRuntime(): Promise<WeChatOcrStatus> {
+  return invoke<WeChatOcrStatus>("delete_wechat_ocr_runtime");
+}
+
 export async function listOcrModels(): Promise<OcrModelInfo[]> {
   if (!isTauri()) return [];
   return invoke<OcrModelInfo[]>("list_ocr_models");

@@ -1,5 +1,6 @@
 pub mod paddle;
 pub mod wechat;
+pub mod wechat_pb;
 
 use crate::layout::OcrResult;
 use paddle::PaddleOcrProvider;
@@ -12,22 +13,28 @@ pub trait OcrProvider: Send + Sync {
 }
 
 pub struct OcrService {
+    resource_dir: PathBuf,
     paddle: PaddleOcrProvider,
 }
 
 impl OcrService {
     pub fn new(resource_dir: PathBuf) -> Self {
         Self {
-            paddle: PaddleOcrProvider::new(resource_dir),
+            paddle: PaddleOcrProvider::new(resource_dir.clone()),
+            resource_dir,
         }
     }
 
     pub fn detect_wechat(&self) -> WeChatOcrStatus {
-        wechat::detect_local_wechat_ocr()
+        wechat::detect_local_wechat_ocr(Some(&self.resource_dir))
     }
 
-    /// Runs OCR with automatic transparent fallback to built-in offline PaddleOCR
-    /// whenever optional WeChatOCR is unavailable or unsupported.
+    pub fn shutdown(&self) {
+        wechat::shutdown_wechat_worker();
+    }
+
+    /// Runs OCR using WeChatOCR when selected and installed, with automatic transparent fallback
+    /// to built-in offline PaddleOCR whenever WeChatOCR is unavailable or errors out.
     pub fn recognize(
         &self,
         png_bytes: &[u8],
@@ -37,17 +44,12 @@ impl OcrService {
         let mut fallback_notice = None;
 
         if preferred_engine == "wechat" {
-            let status = self.detect_wechat();
-            if !status.detected {
-                fallback_notice = Some(
-                    "WeChatOCR 不可用（未检测到组件），已降级为 PaddleOCR".to_string(),
-                );
-            } else {
-                // WeChat C ABI bridge is not yet active; explicitly inform the user of fallback to PaddleOCR
-                fallback_notice = Some(format!(
-                    "已探测到 {}，但 WeChatOCR 运行桥暂不可用，已降级为内置 PaddleOCR",
-                    status.version.unwrap_or_else(|| "WeChatOCR".to_string())
-                ));
+            match wechat::recognize_with_wechat(png_bytes, Some(&self.resource_dir)) {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    eprintln!("[PinTrans] WeChatOCR failed, falling back to PaddleOCR: {err}");
+                    fallback_notice = Some(format!("WeChatOCR 暂不可用（{err}），已降级为内置 PaddleOCR"));
+                }
             }
         }
 

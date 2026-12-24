@@ -9,9 +9,11 @@ import { translate } from "@/i18n";
 import {
   checkForUpdate,
   deleteOcrModel,
+  deleteWeChatOcrRuntime,
   detectWeChatOcr,
   downloadAndInstallUpdate,
   downloadOcrModel,
+  downloadWeChatOcrRuntime,
   getAppVersion,
   getCachedUpdate,
   isTauri,
@@ -29,6 +31,7 @@ import {
   type OcrModelInfo,
   type UpdateCheckResult,
   type UpdateDownloadProgress,
+  type WeChatOcrDownloadProgress,
   type WeChatOcrStatus,
 } from "@/types";
 
@@ -113,6 +116,9 @@ export const SettingsPage: React.FC = () => {
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
   const [recordingKey, setRecordingKey] = useState<keyof AppSettings["shortcuts"] | null>(null);
   const [wechatStatus, setWechatStatus] = useState<WeChatOcrStatus | null>(null);
+  const [wechatDownloading, setWechatDownloading] = useState(false);
+  const [wechatDeleting, setWechatDeleting] = useState(false);
+  const [wechatProgress, setWechatProgress] = useState<WeChatOcrDownloadProgress | null>(null);
   const [ocrModels, setOcrModels] = useState<OcrModelInfo[]>([]);
   const [modelMirror, setModelMirror] = useState<"hf-mirror" | "huggingface">("hf-mirror");
   const [downloadPct, setDownloadPct] = useState<Record<string, number>>({});
@@ -196,7 +202,8 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    let unlistenModel: (() => void) | undefined;
+    let unlistenWechat: (() => void) | undefined;
     void listen<ModelDownloadProgress>("model:download-progress", (ev) => {
       const p = ev.payload;
       setDownloadPct((prev) => ({ ...prev, [p.modelId]: p.percent }));
@@ -205,13 +212,82 @@ export const SettingsPage: React.FC = () => {
       }
     }).then((fn) => {
       if (disposed) fn();
-      else unlisten = fn;
+      else unlistenModel = fn;
+    });
+    void listen<WeChatOcrDownloadProgress>("wechat-ocr:download-progress", (ev) => {
+      const p = ev.payload;
+      setWechatProgress(p);
+      if (p.status === "done") {
+        void refreshOcrMetadata();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenWechat = fn;
     });
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenModel?.();
+      unlistenWechat?.();
     };
   }, [refreshOcrMetadata]);
+
+  const handleDownloadWeChatRuntime = async () => {
+    if (wechatDownloading || wechatDeleting) return;
+    const mirror = modelMirror === "huggingface" ? "github" : "mirror";
+    setWechatDownloading(true);
+    setWechatProgress({
+      percent: 0,
+      currentFile: mirror === "github" ? "WeChatOCR.exe" : "WeChatOcr.nupkg (NuGet CDN)",
+      fileIndex: 1,
+      totalFiles: mirror === "github" ? 9 : 1,
+      downloadedBytes: 0,
+      totalBytes: mirror === "github" ? 60815689 : 141677472,
+      status: "downloading",
+      error: null,
+    });
+    try {
+      const nextStatus = await downloadWeChatOcrRuntime(mirror);
+      setWechatStatus(nextStatus);
+      if (nextStatus.runnable) {
+        await patchSettings({ ocrEngine: "wechat" });
+        flashToast(
+          settings.language === "zh-CN"
+            ? "WeChatOCR 运行时已安装并自动启用"
+            : "WeChatOCR runtime installed and enabled"
+        );
+      }
+    } catch (err) {
+      flashToast(
+        settings.language === "zh-CN"
+          ? `下载 WeChatOCR 运行时失败: ${String(err)}`
+          : `WeChatOCR download failed: ${String(err)}`,
+        "error",
+        4500
+      );
+    } finally {
+      setWechatDownloading(false);
+      setWechatProgress(null);
+    }
+  };
+
+  const handleDeleteWeChatRuntime = async () => {
+    if (wechatDownloading || wechatDeleting) return;
+    setWechatDeleting(true);
+    try {
+      const nextStatus = await deleteWeChatOcrRuntime();
+      setWechatStatus(nextStatus);
+      if (!nextStatus.runnable && settings.ocrEngine === "wechat") {
+        await patchSettings({ ocrEngine: "paddle" });
+      }
+      flashToast(
+        settings.language === "zh-CN" ? "已卸载 WeChatOCR 独立运行时" : "WeChatOCR runtime removed"
+      );
+    } catch (err) {
+      flashToast(String(err), "error", 3500);
+    } finally {
+      setWechatDeleting(false);
+    }
+  };
 
   const handleDownloadModel = async (modelId: string) => {
     setDownloadPct((prev) => ({ ...prev, [modelId]: 1 }));
@@ -816,48 +892,139 @@ export const SettingsPage: React.FC = () => {
                   <div className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
                     <div className="flex items-center gap-3">
                       <div
-                        className="flex h-8 w-8 items-center justify-center rounded-[7px] border"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] border"
                         style={{ background: "var(--bg-subtle)", borderColor: "var(--border-1)" }}
                       >
                         <BrandMark brand="wechat" />
                       </div>
                       <div>
-                        <div className="flex items-center gap-2 text-[13.5px] font-medium">
+                        <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
                           <span>{t("wechatTitle")}</span>
                           {wechatStatus && (
-                            <StatusPill tone="amber">
-                              {wechatStatus.detected
+                            <StatusPill tone={wechatStatus.runnable ? "green" : "amber"}>
+                              {wechatStatus.runnable
                                 ? settings.language === "zh-CN"
-                                  ? `${wechatStatus.version ?? "WeChatOCR"} · 当前降级 PaddleOCR`
-                                  : `${wechatStatus.version ?? "WeChatOCR"} · Fallback: PaddleOCR`
+                                  ? `${wechatStatus.version ?? "WeChatOCR"} · 已就绪`
+                                  : `${wechatStatus.version ?? "WeChatOCR"} · Ready`
                                 : settings.language === "zh-CN"
-                                ? "未检测到 · 自动降级"
-                                : "Not Found · Auto Fallback"}
+                                ? "未安装运行时 (58 MB)"
+                                : "Runtime Not Installed (58 MB)"}
                             </StatusPill>
                           )}
                           {settings.ocrEngine === "wechat" && (
-                            <StatusPill tone="amber">
-                              {settings.language === "zh-CN" ? "已选（降级运行）" : "Selected (Fallback)"}
+                            <StatusPill tone={wechatStatus?.runnable ? "green" : "amber"}>
+                              {wechatStatus?.runnable
+                                ? settings.language === "zh-CN"
+                                  ? "使用中"
+                                  : "Active"
+                                : settings.language === "zh-CN"
+                                ? "已选（降级 PaddleOCR）"
+                                : "Selected (Fallback)"}
                             </StatusPill>
                           )}
                         </div>
                         <div className="text-[12px] text-[var(--fg-secondary)]">{t("wechatDesc")}</div>
                       </div>
                     </div>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void refreshOcrMetadata().then(() =>
-                          flashToast(settings.language === "zh-CN" ? "已完成本机探测" : "Detection refreshed")
-                        );
-                      }}
-                      className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)]"
-                      style={{ background: "var(--bg-card)", borderColor: "var(--border-2)" }}
-                    >
-                      <Icon name="refreshCw" size={12} />
-                      <span>{settings.language === "zh-CN" ? "重新探测" : "Re-detect"}</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!wechatStatus?.runnable || wechatDownloading ? (
+                        <button
+                          disabled={wechatDownloading || wechatDeleting}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDownloadWeChatRuntime();
+                          }}
+                          className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 text-[11.5px] font-medium transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                          style={{
+                            background: "var(--accent-solid)",
+                            color: "var(--accent-on-solid)",
+                          }}
+                        >
+                          <Icon
+                            name={wechatDownloading ? "refreshCw" : "download"}
+                            size={12}
+                            className={wechatDownloading ? "animate-spin" : ""}
+                          />
+                          <span>
+                            {wechatDownloading
+                              ? `${wechatProgress?.percent ?? 0}%`
+                              : settings.language === "zh-CN"
+                              ? "一键下载运行时"
+                              : "Download Runtime"}
+                          </span>
+                        </button>
+                      ) : (
+                        wechatStatus.source === "standalone" && (
+                          <button
+                            disabled={wechatDeleting || wechatDownloading}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteWeChatRuntime();
+                            }}
+                            className="flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-2.5 text-[11.5px] font-medium text-[var(--danger)] hover:bg-[var(--danger-soft)] disabled:cursor-not-allowed disabled:opacity-50"
+                            style={{ background: "var(--bg-card)", borderColor: "var(--border-2)" }}
+                          >
+                            <Icon name="x" size={12} />
+                            <span>{settings.language === "zh-CN" ? "卸载" : "Remove"}</span>
+                          </button>
+                        )
+                      )}
+                      <button
+                        disabled={wechatDownloading || wechatDeleting}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void refreshOcrMetadata().then(() =>
+                            flashToast(
+                              settings.language === "zh-CN" ? "已刷新检测状态" : "Detection refreshed"
+                            )
+                          );
+                        }}
+                        className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                        style={{ background: "var(--bg-card)", borderColor: "var(--border-2)" }}
+                      >
+                        <Icon name="refreshCw" size={12} />
+                        <span>{settings.language === "zh-CN" ? "重新探测" : "Re-detect"}</span>
+                      </button>
+                    </div>
                   </div>
+                  {wechatDownloading && wechatProgress && (
+                    <div
+                      className="border-t px-4 py-2.5"
+                      style={{ background: "var(--bg-card-nested)", borderColor: "var(--border-1)" }}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between text-[11.5px] text-[var(--fg-secondary)]">
+                        <span className="mono truncate">
+                          {wechatProgress.status === "verifying"
+                            ? settings.language === "zh-CN"
+                              ? "正在校验并解压 x64 运行时..."
+                              : "Verifying & extracting x64 runtime..."
+                            : wechatProgress.totalFiles <= 1
+                            ? settings.language === "zh-CN"
+                              ? `正在下载：${wechatProgress.currentFile}`
+                              : `Downloading: ${wechatProgress.currentFile}`
+                            : settings.language === "zh-CN"
+                            ? `正在下载 (${wechatProgress.fileIndex}/${wechatProgress.totalFiles})：${wechatProgress.currentFile}`
+                            : `Downloading (${wechatProgress.fileIndex}/${wechatProgress.totalFiles}): ${wechatProgress.currentFile}`}
+                        </span>
+                        <span className="mono shrink-0 font-medium text-[var(--accent)]">
+                          {wechatProgress.percent}% · {formatBytes(wechatProgress.downloadedBytes)} /{" "}
+                          {formatBytes(wechatProgress.totalBytes)}
+                        </span>
+                      </div>
+                      <div
+                        className="h-1.5 w-full overflow-hidden rounded-full"
+                        style={{ background: "var(--bg-subtle-active)" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-150"
+                          style={{
+                            width: `${Math.max(2, wechatProgress.percent)}%`,
+                            background: "var(--accent-solid)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
                   {wechatStatus && (
                     <div
                       className="mono border-t px-4 py-2 text-[11px] text-[var(--fg-secondary)]"

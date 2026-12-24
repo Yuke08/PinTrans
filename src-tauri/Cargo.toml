@@ -31,6 +31,7 @@ hmac = "0.12"
 md-5 = "0.10"
 base64 = "0.22"
 hex = "0.4"
+flate2 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -52,6 +53,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Memory",
   "Win32_System_DataExchange",
   "Win32_System_Registry",
+  "Win32_System_LibraryLoader",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
